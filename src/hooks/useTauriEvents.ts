@@ -1,0 +1,124 @@
+import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import type {
+  DownloadProgressEvent,
+  GameStatusEvent,
+  InstallLogEvent,
+} from "../types/game";
+import { isTauriRuntime, registerPreviewListeners } from "../utils/previewMock";
+
+interface UseTauriEventsOptions {
+  onExeDropped?: (filePath: string) => void;
+  onGameStatus?: (event: GameStatusEvent) => void;
+}
+
+export function useTauriEvents(options: UseTauriEventsOptions) {
+  const [downloadProgress, setDownloadProgress] =
+    useState<DownloadProgressEvent | null>(null);
+  const [installLogs, setInstallLogs] = useState<InstallLogEvent[]>([]);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+
+  const clearInstallLogs = () => setInstallLogs([]);
+
+  useEffect(() => {
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+
+    if (!isTauriRuntime()) {
+      registerPreviewListeners({
+        onDownloadProgress: (ev) => {
+          if (!active) return;
+          setDownloadProgress(ev);
+          if (ev.stage === "completed") {
+            setTimeout(() => {
+              if (active) setDownloadProgress(null);
+            }, 2200);
+          }
+        },
+        onInstallLog: (ev) => {
+          if (!active) return;
+          setInstallLogs((prev) => [...prev.slice(-400), ev]);
+        },
+      });
+      return () => {
+        active = false;
+        registerPreviewListeners({});
+      };
+    }
+
+    const setup = async () => {
+      try {
+        const u1 = await listen<DownloadProgressEvent>(
+          "download-progress",
+          (ev) => {
+            if (!active) return;
+            setDownloadProgress(ev.payload);
+            if (ev.payload.stage === "completed") {
+              setTimeout(() => {
+                if (active) setDownloadProgress(null);
+              }, 2500);
+            }
+          }
+        );
+        unlisteners.push(u1);
+
+        const u2 = await listen<InstallLogEvent>("install-log", (ev) => {
+          if (!active) return;
+          setInstallLogs((prev) => [...prev.slice(-400), ev.payload]);
+        });
+        unlisteners.push(u2);
+
+        const u3 = await listen<GameStatusEvent>("game-status", (ev) => {
+          if (!active) return;
+          options.onGameStatus?.(ev.payload);
+        });
+        unlisteners.push(u3);
+
+        const win = getCurrentWebviewWindow();
+        const u4 = await win.onDragDropEvent((event) => {
+          if (!active) return;
+          const payload = event.payload;
+          if (payload.type === "enter" || payload.type === "over") {
+            setIsDraggingFile(true);
+          } else if (payload.type === "leave") {
+            setIsDraggingFile(false);
+          } else if (payload.type === "drop") {
+            setIsDraggingFile(false);
+            const exeFile = payload.paths.find((p) => {
+              const low = p.toLowerCase();
+              return (
+                low.endsWith(".exe") ||
+                low.endsWith(".msi") ||
+                low.endsWith(".iso")
+              );
+            });
+            if (exeFile) {
+              setInstallLogs([]);
+              options.onExeDropped?.(exeFile);
+            }
+          }
+        });
+        unlisteners.push(u4);
+      } catch {
+        // Ignore when running outside Tauri webview (e.g., plain browser preview)
+      }
+    };
+
+    void setup();
+
+    return () => {
+      active = false;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
+    };
+  }, [options.onExeDropped, options.onGameStatus]);
+
+  return {
+    downloadProgress,
+    installLogs,
+    clearInstallLogs,
+    isDraggingFile,
+  };
+}
