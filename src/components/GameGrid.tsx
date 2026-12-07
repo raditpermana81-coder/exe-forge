@@ -1,12 +1,14 @@
 import React from "react";
-import { Gamepad2, Play, SlidersHorizontal, Square } from "lucide-react";
+import { Gamepad2, Play, SlidersHorizontal, Square, Zap } from "lucide-react";
 import { toAssetUrl, type Game } from "../types/game";
 
 interface GameGridProps {
   games: Game[];
   runningIds: string[];
+  boostingId?: string | null;
   onLaunch: (gameId: string) => void;
   onStop: (gameId: string) => void;
+  onBoost: (gameId: string) => void;
   onOpenSettings: (game: Game) => void;
 }
 
@@ -22,8 +24,10 @@ function formatFriendlyTime(ts: number | null): string {
 export const GameGrid: React.FC<GameGridProps> = ({
   games,
   runningIds,
+  boostingId = null,
   onLaunch,
   onStop,
+  onBoost,
   onOpenSettings,
 }) => {
   if (games.length === 0) {
@@ -50,7 +54,12 @@ export const GameGrid: React.FC<GameGridProps> = ({
         const coverUrl = toAssetUrl(game.cover_path);
         const iconUrl = toAssetUrl(game.icon_path);
 
+        const isUltraBoost = game.boost_profile === "ultra";
         const activeFlags = [
+          isUltraBoost ? "Boost Ultra" : null,
+          game.low_vram_mode ? "Hemat VRAM" : null,
+          game.fps_limit > 0 ? `${game.fps_limit} FPS` : null,
+          game.cpu_limit > 0 ? `${game.cpu_limit}T` : null,
           game.use_gamemode ? "GameMode" : null,
           game.use_mangohud ? "MangoHud" : null,
           game.use_fsr ? "FSR" : null,
@@ -63,13 +72,21 @@ export const GameGrid: React.FC<GameGridProps> = ({
             className="group rounded-xl border border-zinc-800 bg-[#161619] overflow-hidden flex flex-col transition-colors hover:border-zinc-700"
           >
             {/* Cover Artwork */}
-            <div className="relative h-48 w-full bg-[#1a1a1e] overflow-hidden flex items-center justify-center border-b border-zinc-800/80">
+            <div className="relative h-52 w-full bg-[#1a1a1e] overflow-hidden flex items-center justify-center border-b border-zinc-800/80">
               {coverUrl ? (
-                <img
-                  src={coverUrl}
-                  alt={game.name}
-                  className="w-full h-full object-cover"
-                />
+                <>
+                  <img
+                    src={coverUrl}
+                    alt=""
+                    aria-hidden="true"
+                    className="absolute inset-0 w-full h-full object-cover opacity-35 blur-md scale-110"
+                  />
+                  <img
+                    src={coverUrl}
+                    alt={game.name}
+                    className="relative z-10 max-h-full max-w-full object-contain"
+                  />
+                </>
               ) : iconUrl ? (
                 <div className="flex flex-col items-center gap-2 p-6">
                   <img
@@ -82,13 +99,23 @@ export const GameGrid: React.FC<GameGridProps> = ({
                 <Gamepad2 className="w-10 h-10 text-zinc-600" />
               )}
 
-              <div className="absolute top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2">
-                <span className="px-2 py-0.5 rounded bg-zinc-950/80 border border-zinc-700/80 text-[10px] font-medium text-zinc-300">
-                  {game.install_type === "portable" ? "Portable" : "Terpasang"}
-                </span>
+              <div className="absolute z-20 top-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="px-2 py-0.5 rounded bg-zinc-950/80 border border-zinc-700/80 text-[10px] font-medium text-zinc-300 shrink-0">
+                    {game.install_type === "portable" ? "Portable" : "Terpasang"}
+                  </span>
+                  {game.runner_id && (
+                    <span
+                      className="px-1.5 py-0.5 rounded bg-zinc-950/80 border border-zinc-700/80 text-[10px] text-zinc-400 truncate max-w-[115px]"
+                      title={game.runner_id}
+                    >
+                      {game.runner_id}
+                    </span>
+                  )}
+                </div>
 
                 {isRunning && (
-                  <span className="px-2 py-0.5 rounded bg-zinc-950/85 border border-emerald-700/70 text-[10px] font-medium text-emerald-400 flex items-center gap-1.5">
+                  <span className="px-2 py-0.5 rounded bg-zinc-950/85 border border-emerald-700/70 text-[10px] font-medium text-emerald-400 flex items-center gap-1.5 shrink-0">
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
                     Berjalan
                   </span>
@@ -135,6 +162,24 @@ export const GameGrid: React.FC<GameGridProps> = ({
                     Mainkan
                   </button>
                 )}
+
+                <button
+                  type="button"
+                  disabled={boostingId === game.id}
+                  onClick={() => onBoost(game.id)}
+                  title={
+                    isUltraBoost
+                      ? "Boost Ultra aktif (klik untuk terapkan ulang sesuai PC)"
+                      : "Aktifkan Auto-Boost performa untuk game ini"
+                  }
+                  className={`p-1.5 rounded-lg border transition flex items-center justify-center disabled:opacity-50 ${
+                    isUltraBoost
+                      ? "bg-amber-500/15 border-amber-500/40 text-amber-300 hover:bg-amber-500/25"
+                      : "bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-400 hover:text-amber-300"
+                  }`}
+                >
+                  <Zap className="w-3.5 h-3.5" />
+                </button>
 
                 <button
                   type="button"

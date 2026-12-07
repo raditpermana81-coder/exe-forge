@@ -11,7 +11,10 @@ use crate::installer::{
     run_winetricks_blocking, FinalizeInstallRequest, InstallerInspection,
 };
 use crate::launcher::{
-    detect_system_capabilities, launch_game_async, stop_game_process, SystemCapabilities,
+    apply_recommended_boost as do_apply_recommended_boost,
+    clear_game_shader_cache as do_clear_shader_cache, detect_system_capabilities,
+    launch_game_async, preview_game_launch, stop_game_process, LaunchPlanPreview,
+    SystemCapabilities,
 };
 use crate::metadata::{self, desktop_entry};
 use crate::runner::{
@@ -262,7 +265,9 @@ pub async fn bootstrap_runners(
 #[tauri::command]
 pub fn list_installed_runners(state: State<'_, AppState>) -> Result<Vec<Runner>, String> {
     runner::discover_local_runners(&state.db, &state.paths)?;
-    state.db.list_runners()
+    let mut runners = state.db.list_runners()?;
+    runner::annotate_managed_runners(&mut runners, &state.paths);
+    Ok(runners)
 }
 
 #[tauri::command]
@@ -286,8 +291,15 @@ pub fn set_default_runner(state: State<'_, AppState>, runner_id: String) -> Resu
 
 #[tauri::command]
 pub fn delete_runner(state: State<'_, AppState>, runner_id: String) -> Result<(), String> {
-    if let Some(r) = state.db.get_runner(&runner_id)? {
+    let existing = state.db.get_runner(&runner_id)?;
+    if let Some(ref r) = existing {
         let p = Path::new(&r.install_path);
+        if p.exists() && !p.starts_with(&state.paths.runners_dir) {
+            return Err(format!(
+                "Runner '{}' terpasang di sistem ({}) dan tidak dapat dihapus dari ExeForge.",
+                r.name, r.install_path
+            ));
+        }
         if p.exists() && p.starts_with(&state.paths.runners_dir) {
             if p.is_dir() {
                 let _ = fs::remove_dir_all(p);
@@ -296,7 +308,16 @@ pub fn delete_runner(state: State<'_, AppState>, runner_id: String) -> Result<()
             }
         }
     }
-    state.db.delete_runner(&runner_id)
+    state.db.delete_runner(&runner_id)?;
+    if let Some(deleted) = existing {
+        if deleted.is_default {
+            let remaining = state.db.list_runners()?;
+            if let Some(next_default) = remaining.iter().find(|r| r.kind == deleted.kind) {
+                let _ = state.db.set_default_runner(&next_default.id);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -338,4 +359,94 @@ pub fn open_prefix_folder(
     app.opener()
         .open_path(&game.prefix_path, None::<&str>)
         .map_err(|e| format!("Gagal membuka folder prefix: {}", e))
+}
+
+#[tauri::command]
+pub fn cancel_install_cleanup(state: State<'_, AppState>, game_id: String) -> Result<(), String> {
+    if state.db.get_game(&game_id)?.is_none() {
+        crate::installer::cleanup_failed_install(&state.paths, &game_id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_custom_game_cover(
+    state: State<'_, AppState>,
+    game_id: String,
+    source_image_path: String,
+) -> Result<Game, String> {
+    let _game = state
+        .db
+        .get_game(&game_id)?
+        .ok_or_else(|| "Game tidak ditemukan".to_string())?;
+
+    let src = Path::new(&source_image_path);
+    if !src.is_file() {
+        return Err(format!(
+            "File gambar cover tidak ditemukan: {}",
+            source_image_path
+        ));
+    }
+
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_lowercase())
+        .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp"))
+        .unwrap_or_else(|| "png".to_string());
+
+    fs::create_dir_all(&state.paths.covers_dir)
+        .map_err(|e| format!("Gagal membuat folder cover: {}", e))?;
+
+    let dest = state.paths.covers_dir.join(format!("{}.{}", game_id, ext));
+    fs::copy(src, &dest).map_err(|e| format!("Gagal menyalin gambar cover: {}", e))?;
+    let dest_str = dest.to_string_lossy().to_string();
+
+    state
+        .db
+        .update_game_media(&game_id, Some(&dest_str), None)?;
+
+    state
+        .db
+        .get_game(&game_id)?
+        .ok_or_else(|| "Game tidak ditemukan".to_string())
+}
+
+#[tauri::command]
+pub fn run_prefix_tool(
+    state: State<'_, AppState>,
+    game_id: String,
+    tool: String,
+) -> Result<(), String> {
+    crate::launcher::run_prefix_tool(&state.db, &state.paths, &game_id, &tool)
+}
+
+#[tauri::command]
+pub fn preview_launch_plan(
+    state: State<'_, AppState>,
+    game_id: String,
+    draft: Option<GameSettingsUpdate>,
+) -> Result<LaunchPlanPreview, String> {
+    preview_game_launch(&state.db, &state.paths, &game_id, draft.as_ref())
+}
+
+#[tauri::command]
+pub fn apply_recommended_boost(
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<Game, String> {
+    do_apply_recommended_boost(&state.db, &state.paths, &game_id)
+}
+
+#[tauri::command]
+pub fn clear_shader_cache(
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<u64, String> {
+    if state.tracker.is_running(&game_id) {
+        return Err(
+            "Hentikan game terlebih dahulu sebelum membersihkan cache shader.".to_string(),
+        );
+    }
+    do_clear_shader_cache(&state.db, &state.paths, &game_id)
 }

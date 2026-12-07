@@ -39,7 +39,7 @@ pub fn analyze_pe_bytes(bytes: &[u8]) -> Result<PeAnalysis, String> {
     let rsrc = parse_resources(bytes, &pe.sections);
     let (product_name, file_description) = rsrc
         .as_ref()
-        .and_then(|r| r.version_bytes.as_deref())
+        .and_then(|r| r.version_bytes)
         .map(extract_version_strings)
         .unwrap_or((None, None));
 
@@ -67,7 +67,7 @@ pub fn extract_best_icon_png(exe_path: &Path, out_png_path: &Path) -> Result<boo
     let Some(rsrc) = parse_resources(&bytes, &pe.sections) else {
         return Ok(false);
     };
-    let Some(group_bytes) = rsrc.group_icon_bytes.as_deref() else {
+    let Some(group_bytes) = rsrc.group_icon_bytes else {
         return Ok(false);
     };
     let Some(ico_bytes) = build_ico_from_group(group_bytes, &rsrc.icons) else {
@@ -280,23 +280,19 @@ fn parse_resources<'a>(bytes: &'a [u8], sections: &[SectionTable]) -> Option<Ext
                     }
                 }
             }
-            RT_GROUP_ICON => {
-                if group_icon_bytes.is_none() {
-                    for (_, grp_off) in dir_entries(bytes, rsrc_base, type_dir_rel) {
-                        if let Some(data) = first_leaf_bytes(bytes, sections, rsrc_base, grp_off) {
-                            group_icon_bytes = Some(data);
-                            break;
-                        }
+            RT_GROUP_ICON if group_icon_bytes.is_none() => {
+                for (_, grp_off) in dir_entries(bytes, rsrc_base, type_dir_rel) {
+                    if let Some(data) = first_leaf_bytes(bytes, sections, rsrc_base, grp_off) {
+                        group_icon_bytes = Some(data);
+                        break;
                     }
                 }
             }
-            RT_VERSION => {
-                if version_bytes.is_none() {
-                    for (_, ver_off) in dir_entries(bytes, rsrc_base, type_dir_rel) {
-                        if let Some(data) = first_leaf_bytes(bytes, sections, rsrc_base, ver_off) {
-                            version_bytes = Some(data);
-                            break;
-                        }
+            RT_VERSION if version_bytes.is_none() => {
+                for (_, ver_off) in dir_entries(bytes, rsrc_base, type_dir_rel) {
+                    if let Some(data) = first_leaf_bytes(bytes, sections, rsrc_base, ver_off) {
+                        version_bytes = Some(data);
+                        break;
                     }
                 }
             }
@@ -402,8 +398,10 @@ fn find_utf16_string_entry(data: &[u8], key: &str) -> Option<String> {
     let raw_val = data.get(val_start..val_start + val_byte_len)?;
 
     let u16s: Vec<u16> = raw_val
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .take_while(|&c| c != 0)
         .collect();
 
@@ -465,5 +463,93 @@ mod tests {
         let (product, desc) = extract_version_strings(&buf);
         assert_eq!(product.as_deref(), Some("Hollow Knight"));
         assert_eq!(desc, None);
+    }
+
+    #[test]
+    fn test_parse_resources_first_group_icon_and_version_win() {
+        // Build a minimal synthetic PE32 header + .rsrc section containing:
+        // - RT_ICON (id=1) -> b"ICON1"
+        // - two RT_GROUP_ICON type entries -> b"GRP1" then b"GRP2" (GRP1 must win)
+        // - two RT_VERSION type entries -> b"VER1" then b"VER2" (VER1 must win)
+        let rsrc_rva: u32 = 0x2000;
+        let rsrc_raw: usize = 0x200;
+        let mut pe = vec![0u8; 0x800];
+
+        // DOS header ("MZ" + e_lfanew = 0x80)
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+
+        // PE signature + COFF header + PE32 optional header
+        let pe_off = 0x80usize;
+        pe[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+        let opt = pe_off + 24;
+        pe[opt..opt + 2].copy_from_slice(&0x10Bu16.to_le_bytes()); // PE32
+        pe[opt + 92..opt + 96].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+        // DataDirectory[2] = Resource table (rva, size)
+        pe[opt + 96 + 16..opt + 96 + 20].copy_from_slice(&rsrc_rva.to_le_bytes());
+        pe[opt + 96 + 20..opt + 96 + 24].copy_from_slice(&0x400u32.to_le_bytes());
+
+        let write_u16 = |buf: &mut [u8], off: usize, v: u16| {
+            buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_dir = |buf: &mut [u8], rel: usize, entries: &[(u32, u32)]| {
+            let off = rsrc_raw + rel;
+            write_u16(buf, off + 12, 0);
+            write_u16(buf, off + 14, entries.len() as u16);
+            for (i, &(id, target)) in entries.iter().enumerate() {
+                write_u32(buf, off + 16 + i * 8, id);
+                write_u32(buf, off + 20 + i * 8, target);
+            }
+        };
+        let write_data_entry = |buf: &mut [u8], rel: usize, payload_rel: usize, payload: &[u8]| {
+            let off = rsrc_raw + rel;
+            write_u32(buf, off, rsrc_rva + payload_rel as u32);
+            write_u32(buf, off + 4, payload.len() as u32);
+            buf[rsrc_raw + payload_rel..rsrc_raw + payload_rel + payload.len()]
+                .copy_from_slice(payload);
+        };
+
+        // Root directory at rel 0x000: 5 type entries (including duplicate RT_GROUP_ICON & RT_VERSION)
+        write_dir(
+            &mut pe,
+            0x000,
+            &[
+                (RT_ICON, 0x8000_0000 | 0x060),
+                (RT_GROUP_ICON, 0x8000_0000 | 0x080),
+                (RT_GROUP_ICON, 0x8000_0000 | 0x0A0),
+                (RT_VERSION, 0x8000_0000 | 0x0C0),
+                (RT_VERSION, 0x8000_0000 | 0x0E0),
+            ],
+        );
+
+        // Name/ID subdirs pointing directly to data entries
+        write_dir(&mut pe, 0x060, &[(1, 0x100)]);
+        write_dir(&mut pe, 0x080, &[(1, 0x110)]);
+        write_dir(&mut pe, 0x0A0, &[(2, 0x120)]);
+        write_dir(&mut pe, 0x0C0, &[(1, 0x130)]);
+        write_dir(&mut pe, 0x0E0, &[(2, 0x140)]);
+
+        // Data entries + payloads
+        write_data_entry(&mut pe, 0x100, 0x200, b"ICON1");
+        write_data_entry(&mut pe, 0x110, 0x210, b"GRP1");
+        write_data_entry(&mut pe, 0x120, 0x220, b"GRP2");
+        write_data_entry(&mut pe, 0x130, 0x230, b"VER1");
+        write_data_entry(&mut pe, 0x140, 0x240, b"VER2");
+
+        let sec = SectionTable {
+            virtual_address: rsrc_rva,
+            virtual_size: 0x400,
+            size_of_raw_data: 0x400,
+            pointer_to_raw_data: rsrc_raw as u32,
+            ..Default::default()
+        };
+
+        let extracted = parse_resources(&pe, &[sec]).expect("should parse synthetic .rsrc");
+        assert_eq!(extracted.icons.get(&1).copied(), Some(b"ICON1".as_slice()));
+        assert_eq!(extracted.group_icon_bytes, Some(b"GRP1".as_slice()));
+        assert_eq!(extracted.version_bytes, Some(b"VER1".as_slice()));
     }
 }

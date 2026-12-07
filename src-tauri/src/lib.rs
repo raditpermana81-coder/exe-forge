@@ -80,6 +80,12 @@ pub fn run() {
             commands::save_app_settings,
             commands::read_game_log,
             commands::open_prefix_folder,
+            commands::cancel_install_cleanup,
+            commands::set_custom_game_cover,
+            commands::run_prefix_tool,
+            commands::preview_launch_plan,
+            commands::apply_recommended_boost,
+            commands::clear_shader_cache,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ExeForge Tauri application");

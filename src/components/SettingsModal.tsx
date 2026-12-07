@@ -44,12 +44,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const capRows = [
     {
+      label: "Kernel NTSync (/dev/ntsync)",
+      ok: capabilities?.has_ntsync ?? false,
+    },
+    {
       label: "GameMode (optimasi CPU/GPU)",
       ok: capabilities?.has_gamemode ?? false,
     },
     {
       label: "MangoHud (penghitung FPS)",
       ok: capabilities?.has_mangohud ?? false,
+    },
+    {
+      label: "Gamescope (micro-compositor)",
+      ok: capabilities?.has_gamescope ?? false,
     },
     {
       label: "Dukungan Vulkan (vulkaninfo)",
@@ -159,6 +167,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <h3 className="text-xs font-semibold text-zinc-200 mb-2">
               Diagnostik Sistem Linux
             </h3>
+            {capabilities && (
+              <div className="pb-2 mb-2 border-b border-zinc-800/80 space-y-1 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-zinc-400">GPU Terdeteksi</span>
+                  <span className="text-zinc-100 font-medium truncate">
+                    {capabilities.gpu_name ?? capabilities.gpu_vendor.toUpperCase()}
+                    {capabilities.gpu_vram_mb
+                      ? ` · ${capabilities.gpu_vram_mb} MiB`
+                      : ""}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-zinc-400">CPU Thread</span>
+                  <span className="text-zinc-100 font-medium">
+                    {capabilities.cpu_threads} Thread
+                  </span>
+                </div>
+              </div>
+            )}
             {capRows.map((row) => (
               <div
                 key={row.label}

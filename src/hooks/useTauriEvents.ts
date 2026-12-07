@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import type {
@@ -18,6 +18,11 @@ export function useTauriEvents(options: UseTauriEventsOptions) {
     useState<DownloadProgressEvent | null>(null);
   const [installLogs, setInstallLogs] = useState<InstallLogEvent[]>([]);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
+
+  const onExeDroppedRef = useRef(options.onExeDropped);
+  const onGameStatusRef = useRef(options.onGameStatus);
+  onExeDroppedRef.current = options.onExeDropped;
+  onGameStatusRef.current = options.onGameStatus;
 
   const clearInstallLogs = () => setInstallLogs([]);
 
@@ -71,7 +76,7 @@ export function useTauriEvents(options: UseTauriEventsOptions) {
 
         const u3 = await listen<GameStatusEvent>("game-status", (ev) => {
           if (!active) return;
-          options.onGameStatus?.(ev.payload);
+          onGameStatusRef.current?.(ev.payload);
         });
         unlisteners.push(u3);
 
@@ -95,7 +100,7 @@ export function useTauriEvents(options: UseTauriEventsOptions) {
             });
             if (exeFile) {
               setInstallLogs([]);
-              options.onExeDropped?.(exeFile);
+              onExeDroppedRef.current?.(exeFile);
             }
           }
         });
@@ -113,7 +118,7 @@ export function useTauriEvents(options: UseTauriEventsOptions) {
         unlisten();
       }
     };
-  }, [options.onExeDropped, options.onGameStatus]);
+  }, []);
 
   return {
     downloadProgress,

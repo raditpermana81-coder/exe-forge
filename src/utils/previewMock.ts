@@ -6,6 +6,7 @@ import type {
   GameSettingsUpdate,
   InstallerInspection,
   InstallLogEvent,
+  LaunchPlanPreview,
   RemoteRelease,
   Runner,
   RunnerBootstrapStatus,
@@ -76,6 +77,10 @@ let mockGames: Game[] = [
     use_esync: true,
     use_fsync: true,
     use_nvapi: false,
+    boost_profile: "balanced",
+    fps_limit: 0,
+    cpu_limit: 0,
+    low_vram_mode: false,
     custom_env_json: "{}",
     desktop_entry_path:
       "/home/user/.local/share/applications/exeforge-demo-hollow-knight.desktop",
@@ -105,6 +110,10 @@ let mockGames: Game[] = [
     use_esync: true,
     use_fsync: true,
     use_nvapi: false,
+    boost_profile: "ultra",
+    fps_limit: 60,
+    cpu_limit: 0,
+    low_vram_mode: true,
     custom_env_json: "{}",
     desktop_entry_path: null,
     created_at: nowSec - 172800,
@@ -119,6 +128,7 @@ let mockRunners: Runner[] = [
     kind: "ge-proton",
     install_path: "/home/user/.local/share/exeforge/runners/GE-Proton9-25",
     is_default: true,
+    is_managed: true,
   },
   {
     id: "umu-1.4.4",
@@ -126,6 +136,7 @@ let mockRunners: Runner[] = [
     kind: "umu",
     install_path: "/home/user/.local/share/exeforge/runners/umu-launcher/umu-run",
     is_default: true,
+    is_managed: true,
   },
 ];
 
@@ -322,6 +333,10 @@ export const previewApi = {
       use_esync: true,
       use_fsync: true,
       use_nvapi: false,
+      boost_profile: "balanced",
+      fps_limit: 0,
+      cpu_limit: 0,
+      low_vram_mode: false,
       custom_env_json: "{}",
       desktop_entry_path: req.create_desktop_shortcut
         ? `/home/user/.local/share/applications/exeforge-${req.game_id}.desktop`
@@ -361,10 +376,17 @@ export const previewApi = {
   getSystemCapabilities: async (): Promise<SystemCapabilities> => ({
     has_gamemode: true,
     has_mangohud: true,
+    has_gamescope: false,
     has_vulkaninfo: true,
     has_winetricks: true,
     has_umu_system: true,
     has_iso_tools: true,
+    has_ntsync: true,
+    gpu_vendor: "nvidia",
+    gpu_name: "NVIDIA GeForce GTX 1650",
+    gpu_vram_mb: 4096,
+    cpu_threads: 32,
+    is_low_vram: true,
   }),
   getBootstrapStatus: async (): Promise<RunnerBootstrapStatus> => ({
     has_umu: mockRunners.some((r) => r.kind === "umu"),
@@ -456,4 +478,68 @@ export const previewApi = {
   readGameLog: async (gameId: string): Promise<string> =>
     `=== ExeForge Preview Log (${gameId}) ===\n[SIMULASI] gamemoderun mangohud umu-run ...\n[OUT] Proton: Upgrading prefix...\n[OUT] fsync: up and running.`,
   openPrefixFolder: async (): Promise<void> => {},
+  cancelInstallCleanup: async (_gameId: string): Promise<void> => {},
+  setCustomGameCover: async (
+    gameId: string,
+    _sourceImagePath: string
+  ): Promise<Game> => {
+    const found = mockGames.find((g) => g.id === gameId);
+    if (!found) throw new Error("Game tidak ditemukan");
+    return found;
+  },
+  runPrefixTool: async (
+    _gameId: string,
+    _tool: "winecfg" | "kill-wineserver"
+  ): Promise<void> => {},
+  previewLaunchPlan: async (
+    gameId: string,
+    draft?: GameSettingsUpdate
+  ): Promise<LaunchPlanPreview> => {
+    const base = mockGames.find((x) => x.id === gameId);
+    const g = base && draft ? { ...base, ...draft } : base;
+    return {
+      plan: {
+        program: g?.use_gamemode ? "gamemoderun" : "/usr/bin/umu-run",
+        args: g?.use_gamemode
+          ? ["/usr/bin/umu-run", g.exe_path]
+          : [g?.exe_path ?? "/games/game.exe"],
+        env: {
+          WINEPREFIX: g?.prefix_path ?? "/tmp/pfx",
+          PROTON_USE_NTSYNC: g?.use_esync && g?.use_fsync ? "1" : "0",
+          VKD3D_CONFIG: g?.low_vram_mode ? "no_upload_hvv,nodxr" : "",
+          DXVK_CONFIG: g?.low_vram_mode ? "dxgi.maxDeviceMemory=3072" : "",
+          ...(g && g.fps_limit > 0
+            ? {
+                DXVK_FRAME_RATE: String(g.fps_limit),
+                VKD3D_FRAME_RATE: String(g.fps_limit),
+              }
+            : {}),
+        },
+        working_dir: g?.working_dir ?? "/games",
+      },
+      detected_proxy_dlls: [],
+      shader_cache_bytes: 6_350_000,
+      warnings: [],
+    };
+  },
+  applyRecommendedBoost: async (gameId: string): Promise<Game> => {
+    mockGames = mockGames.map((g) =>
+      g.id === gameId
+        ? {
+            ...g,
+            use_gamemode: true,
+            use_esync: true,
+            use_fsync: true,
+            use_nvapi: true,
+            boost_profile: "ultra",
+            low_vram_mode: false,
+            cpu_limit: 16,
+          }
+        : g
+    );
+    const found = mockGames.find((g) => g.id === gameId);
+    if (!found) throw new Error("Game tidak ditemukan");
+    return found;
+  },
+  clearShaderCache: async (_gameId: string): Promise<number> => 6_350_000,
 };

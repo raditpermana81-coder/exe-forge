@@ -213,7 +213,15 @@ export const RunnerManager: React.FC<RunnerManagerProps> = ({
               </div>
             ) : (
               <div className="space-y-2">
-                {runners.map((runner) => (
+                {runners.map((runner) => {
+                  const isSystemRunner =
+                    runner.is_managed !== undefined
+                      ? !runner.is_managed
+                      : runner.install_path.startsWith("/usr/") ||
+                        runner.install_path.includes(
+                          "/Steam/compatibilitytools.d/"
+                        );
+                  return (
                   <div
                     key={runner.id}
                     className="rounded-lg border border-zinc-800 bg-[#121215] px-3.5 py-2.5 flex items-center justify-between gap-3"
@@ -226,6 +234,11 @@ export const RunnerManager: React.FC<RunnerManagerProps> = ({
                         <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 uppercase">
                           {runner.kind}
                         </span>
+                        {isSystemRunner && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-700 text-zinc-400">
+                            Sistem
+                          </span>
+                        )}
                         {runner.is_default && (
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700 text-zinc-200 font-medium">
                             Utama
@@ -248,17 +261,20 @@ export const RunnerManager: React.FC<RunnerManagerProps> = ({
                           <Star className="w-3.5 h-3.5" />
                         </button>
                       )}
-                      <button
-                        type="button"
-                        onClick={() => handleDelete(runner.id)}
-                        title="Hapus versi ini"
-                        className="p-1.5 rounded-md bg-zinc-900 hover:bg-red-950/60 border border-zinc-800 text-zinc-400 hover:text-red-300"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {!isSystemRunner && (
+                        <button
+                          type="button"
+                          onClick={() => handleDelete(runner.id)}
+                          title="Hapus versi ini"
+                          className="p-1.5 rounded-md bg-zinc-900 hover:bg-red-950/60 border border-zinc-800 text-zinc-400 hover:text-red-300"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

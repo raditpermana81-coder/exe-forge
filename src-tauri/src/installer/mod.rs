@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,18 @@ fn emit_install_log(app: Option<&AppHandle>, job_id: &str, stage: &str, line: im
     }
 }
 
+/// Removes temporary prefix and icon artifacts created for an aborted or failed install.
+pub fn cleanup_failed_install(paths: &AppPaths, game_id: &str) {
+    let prefix = paths.prefixes_dir.join(game_id);
+    if prefix.exists() && prefix.starts_with(&paths.prefixes_dir) {
+        let _ = fs::remove_dir_all(prefix);
+    }
+    let icon = paths.icons_dir.join(format!("{}.png", game_id));
+    if icon.is_file() {
+        let _ = fs::remove_file(icon);
+    }
+}
+
 /// Cleans an installer/executable filename into a human-friendly game title.
 pub fn clean_game_name_from_path(path: &Path) -> String {
     let stem = path
@@ -95,6 +108,60 @@ pub fn clean_game_name_from_path(path: &Path) -> String {
     }
 }
 
+/// Heuristically detects whether an `.exe` is already a pre-installed/portable game
+/// rather than a standalone setup installer (by checking non-installer name and >= 3 DLLs alongside it).
+pub fn looks_like_portable_game(exe_path: &Path) -> bool {
+    let is_exe = exe_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if !is_exe {
+        return false;
+    }
+
+    let lower_name = exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_lowercase();
+
+    let installer_keywords = [
+        "setup",
+        "install",
+        "unins",
+        "redist",
+        "vcredist",
+        "dxsetup",
+        "update",
+        "patch",
+        "autorun",
+    ];
+    if installer_keywords.iter().any(|kw| lower_name.contains(kw)) {
+        return false;
+    }
+
+    let Some(parent) = exe_path.parent() else {
+        return false;
+    };
+    let Ok(entries) = fs::read_dir(parent) else {
+        return false;
+    };
+
+    let dll_count = entries
+        .flatten()
+        .filter(|e| {
+            let p = e.path();
+            p.is_file()
+                && p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+        })
+        .take(3)
+        .count();
+
+    dll_count >= 3
+}
+
 /// Runs a Windows installer `.exe` inside a fresh isolated Proton prefix via `umu-run`,
 /// snapshots `drive_c` before and after, ranks candidate main executables, and runs PE analysis.
 pub async fn run_exe_installer(
@@ -111,6 +178,15 @@ pub async fn run_exe_installer(
         return Err(format!("File installer tidak ditemukan: {}", installer_path));
     }
 
+    let is_iso = installer
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("iso"));
+
+    if !is_iso && looks_like_portable_game(&installer) {
+        return inspect_portable_exe(db, paths, installer_path, custom_name, runner_id).await;
+    }
+
     let runner = resolve_proton_runner(db, runner_id.as_deref())?;
     let umu_bin = runner::resolve_umu_binary(db, paths).ok_or_else(|| {
         "umu-run tidak ditemukan. Silakan unduh UMU-Launcher di menu Runner Manager terlebih dahulu.".to_string()
@@ -121,11 +197,6 @@ pub async fn run_exe_installer(
     let drive_c = prefix_path.join("drive_c");
     fs::create_dir_all(&drive_c)
         .map_err(|e| format!("Gagal membuat folder prefix: {}", e))?;
-
-    let is_iso = installer
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("iso"));
 
     let mut _iso_session: Option<iso_handler::IsoSession> = None;
     let effective_installer: PathBuf = if is_iso {
@@ -182,7 +253,7 @@ pub async fn run_exe_installer(
     let prefix_clone = prefix_path.clone();
     let runner_path = PathBuf::from(&runner.install_path);
 
-    let exit_code = tokio::task::spawn_blocking(move || -> Result<Option<i32>, String> {
+    let exit_code = match tokio::task::spawn_blocking(move || -> Result<Option<i32>, String> {
         run_umu_process_streaming(
             Some(&app_clone),
             &job_clone,
@@ -196,7 +267,19 @@ pub async fn run_exe_installer(
         )
     })
     .await
-    .map_err(|e| format!("Gagal menjalankan thread installer: {}", e))??;
+    {
+        Ok(Ok(code)) => code,
+        Ok(Err(err)) => {
+            drop(_iso_session);
+            cleanup_failed_install(paths, &game_id);
+            return Err(err);
+        }
+        Err(e) => {
+            drop(_iso_session);
+            cleanup_failed_install(paths, &game_id);
+            return Err(format!("Gagal menjalankan thread installer: {}", e));
+        }
+    };
 
     drop(_iso_session);
 
@@ -214,6 +297,7 @@ pub async fn run_exe_installer(
 
     let candidates = diff_and_rank_exes(&drive_c, &before_exes, &after_exes, Some(&fallback_name));
     if candidates.is_empty() {
+        cleanup_failed_install(paths, &game_id);
         return Err(format!(
             "Tidak ada file .exe baru yang terdeteksi di prefix setelah installer selesai (exit code: {:?}).",
             exit_code
@@ -430,6 +514,7 @@ pub async fn finalize_install(
         None
     };
 
+    let caps = crate::launcher::detect_system_capabilities();
     let mut game = Game {
         id: req.game_id.clone(),
         name: req.name.trim().to_string(),
@@ -441,13 +526,17 @@ pub async fn finalize_install(
         cover_path,
         icon_path,
         launch_args: String::new(),
-        use_gamemode: settings.default_gamemode,
+        use_gamemode: settings.default_gamemode && caps.has_gamemode,
         use_mangohud: settings.default_mangohud,
         use_fsr: settings.default_fsr,
         dxvk_async: false,
         use_esync: true,
         use_fsync: true,
-        use_nvapi: false,
+        use_nvapi: caps.gpu_vendor == "nvidia",
+        boost_profile: "balanced".to_string(),
+        fps_limit: 0,
+        cpu_limit: 0,
+        low_vram_mode: false,
         custom_env_json: "{}".to_string(),
         desktop_entry_path: None,
         created_at: Utc::now().timestamp(),
@@ -502,14 +591,17 @@ pub fn run_winetricks_blocking(
             cmd.env("WINE", wine_bin);
         }
 
-        stream_command(app, job_id, "installing-deps", cmd, log_path)?;
+        let code = stream_command(app, job_id, "installing-deps", cmd, log_path)?;
+        if code != Some(0) {
+            return Err(format!("Winetricks gagal dijalankan (exit code: {:?})", code));
+        }
         return Ok(());
     }
 
     if let Some(umu) = umu_bin {
         let mut args = vec!["winetricks".to_string(), "-q".to_string()];
         args.extend(verbs.iter().cloned());
-        run_umu_process_streaming(
+        let code = run_umu_process_streaming(
             app,
             job_id,
             "installing-deps",
@@ -520,6 +612,9 @@ pub fn run_winetricks_blocking(
             &args[1..],
             log_path,
         )?;
+        if code != Some(0) {
+            return Err(format!("Winetricks gagal dijalankan (exit code: {:?})", code));
+        }
         return Ok(());
     }
 
@@ -579,7 +674,7 @@ fn stream_command(
     if let Some(parent) = log_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let mut log_file = File::create(log_path).ok();
+    let shared_log = Arc::new(Mutex::new(File::create(log_path).ok()));
 
     let mut child = cmd
         .spawn()
@@ -591,47 +686,92 @@ fn stream_command(
     let app_out = app.cloned();
     let job_out = job_id.to_string();
     let stage_out = stage.to_string();
-    let out_handle = std::thread::spawn(move || -> Vec<String> {
-        let mut lines = Vec::new();
+    let log_out = Arc::clone(&shared_log);
+    let out_handle = std::thread::spawn(move || {
         if let Some(pipe) = stdout {
             for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                emit_install_log(app_out.as_ref(), &job_out, &stage_out, line.clone());
-                lines.push(line);
+                if let Ok(mut guard) = log_out.lock() {
+                    if let Some(ref mut f) = *guard {
+                        let _ = writeln!(f, "[OUT] {}", line);
+                        let _ = f.flush();
+                    }
+                }
+                emit_install_log(app_out.as_ref(), &job_out, &stage_out, line);
             }
         }
-        lines
     });
 
     let app_err = app.cloned();
     let job_err = job_id.to_string();
     let stage_err = stage.to_string();
-    let err_handle = std::thread::spawn(move || -> Vec<String> {
-        let mut lines = Vec::new();
+    let log_err = Arc::clone(&shared_log);
+    let err_handle = std::thread::spawn(move || {
         if let Some(pipe) = stderr {
             for line in BufReader::new(pipe).lines().map_while(Result::ok) {
-                emit_install_log(app_err.as_ref(), &job_err, &stage_err, line.clone());
-                lines.push(line);
+                if let Ok(mut guard) = log_err.lock() {
+                    if let Some(ref mut f) = *guard {
+                        let _ = writeln!(f, "[ERR] {}", line);
+                        let _ = f.flush();
+                    }
+                }
+                emit_install_log(app_err.as_ref(), &job_err, &stage_err, line);
             }
         }
-        lines
     });
 
     let status = child
         .wait()
         .map_err(|e| format!("Gagal menunggu proses selesai: {}", e))?;
 
-    if let Some(ref mut f) = log_file {
-        if let Ok(lines) = out_handle.join() {
-            for l in lines {
-                let _ = writeln!(f, "[OUT] {}", l);
-            }
-        }
-        if let Ok(lines) = err_handle.join() {
-            for l in lines {
-                let _ = writeln!(f, "[ERR] {}", l);
-            }
-        }
-    }
+    let _ = out_handle.join();
+    let _ = err_handle.join();
 
     Ok(status.code())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cleanup_failed_install_removes_prefix_and_icon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_data_dir(tmp.path());
+        paths.ensure_dirs().unwrap();
+
+        let game_id = "aborted-job-123";
+        let prefix = paths.prefixes_dir.join(game_id);
+        fs::create_dir_all(prefix.join("drive_c")).unwrap();
+        let icon = paths.icons_dir.join(format!("{}.png", game_id));
+        fs::write(&icon, b"png").unwrap();
+
+        cleanup_failed_install(&paths, game_id);
+
+        assert!(!prefix.exists());
+        assert!(!icon.exists());
+    }
+
+    #[test]
+    fn test_looks_like_portable_game() {
+        let tmp = tempfile::tempdir().unwrap();
+        let setup_dir = tmp.path().join("installer_only");
+        fs::create_dir_all(&setup_dir).unwrap();
+        let setup_exe = setup_dir.join("Setup_Game.exe");
+        File::create(&setup_exe).unwrap();
+        File::create(setup_dir.join("a.dll")).unwrap();
+        File::create(setup_dir.join("b.dll")).unwrap();
+        File::create(setup_dir.join("c.dll")).unwrap();
+        assert!(!looks_like_portable_game(&setup_exe));
+
+        let game_dir = tmp.path().join("portable_game");
+        fs::create_dir_all(&game_dir).unwrap();
+        let game_exe = game_dir.join("FC27.exe");
+        File::create(&game_exe).unwrap();
+        File::create(game_dir.join("version.dll")).unwrap();
+        File::create(game_dir.join("steam_api64.dll")).unwrap();
+        assert!(!looks_like_portable_game(&game_exe));
+
+        File::create(game_dir.join("oo2core_9_win64.dll")).unwrap();
+        assert!(looks_like_portable_game(&game_exe));
+    }
 }

@@ -1,20 +1,29 @@
 import React, { useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
+  AlertTriangle,
   ChevronDown,
+  Cpu,
   FileText,
   FolderOpen,
+  ImagePlus,
   MonitorUp,
+  Power,
   RefreshCw,
   Save,
+  Sparkles,
+  Terminal,
   Trash2,
   Wrench,
   X,
+  Zap,
 } from "lucide-react";
 import {
   api,
+  formatBytes,
   type Game,
   type GameSettingsUpdate,
+  type LaunchPlanPreview,
   type Runner,
   type SystemCapabilities,
 } from "../types/game";
@@ -37,6 +46,32 @@ const WINETRICKS_FRIENDLY: Array<{ verb: string; label: string }> = [
   { verb: "mf", label: "Pemutar Video" },
 ];
 
+function gameToForm(g: Game): GameSettingsUpdate {
+  return {
+    id: g.id,
+    name: g.name,
+    exe_path: g.exe_path,
+    working_dir: g.working_dir,
+    runner_id: g.runner_id,
+    launch_args: g.launch_args,
+    use_gamemode: g.use_gamemode,
+    use_mangohud: g.use_mangohud,
+    use_fsr: g.use_fsr,
+    dxvk_async: g.dxvk_async,
+    use_esync: g.use_esync,
+    use_fsync: g.use_fsync,
+    use_nvapi: g.use_nvapi,
+    boost_profile: g.boost_profile || "balanced",
+    fps_limit: g.fps_limit ?? 0,
+    cpu_limit: g.cpu_limit ?? 0,
+    low_vram_mode: Boolean(g.low_vram_mode),
+    custom_env_json: g.custom_env_json || "{}",
+  };
+}
+
+const FPS_PRESETS = [50, 60, 75, 90, 100, 120, 144];
+const CPU_PRESETS = [4, 6, 8, 12, 16, 24];
+
 export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
   game,
   runners,
@@ -51,35 +86,68 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [customVerb, setCustomVerb] = useState("");
   const [deletePrefix, setDeletePrefix] = useState(true);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [logText, setLogText] = useState<string | null>(null);
+  const [launchPreview, setLaunchPreview] = useState<LaunchPlanPreview | null>(
+    null
+  );
+  const [showLaunchPlan, setShowLaunchPlan] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
 
+  const gameId = game?.id ?? null;
+
+  // Only reset drawer form & panels when switching to a different game or closing,
+  // so saving/updating cover/toggling shortcut never wipes unsaved edits or collapses Inspeksi Env.
   useEffect(() => {
     if (game) {
-      setForm({
-        id: game.id,
-        name: game.name,
-        exe_path: game.exe_path,
-        working_dir: game.working_dir,
-        runner_id: game.runner_id,
-        launch_args: game.launch_args,
-        use_gamemode: game.use_gamemode,
-        use_mangohud: game.use_mangohud,
-        use_fsr: game.use_fsr,
-        dxvk_async: game.dxvk_async,
-        use_esync: game.use_esync,
-        use_fsync: game.use_fsync,
-        use_nvapi: game.use_nvapi,
-        custom_env_json: game.custom_env_json || "{}",
-      });
+      setForm(gameToForm(game));
       setLogText(null);
-      setShowAdvanced(false);
+      setShowLaunchPlan(false);
+      setConfirmDelete(false);
     } else {
       setForm(null);
+      setLaunchPreview(null);
+      setShowAdvanced(false);
     }
-  }, [game]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gameId]);
+
+  // Live-preview launch plan & warnings from current draft form (debounced)
+  useEffect(() => {
+    if (!gameId || !form || form.id !== gameId) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void api
+        .previewLaunchPlan(gameId, form)
+        .then((res) => {
+          if (!cancelled) setLaunchPreview(res);
+        })
+        .catch(() => {
+          if (!cancelled) setLaunchPreview(null);
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [gameId, form]);
 
   if (!game || !form) return null;
+
+  const isDirty = JSON.stringify(form) !== JSON.stringify(gameToForm(game));
+  const hostThreads = capabilities?.cpu_threads ?? 32;
+  const cpuOptions = Array.from(
+    new Set([
+      ...CPU_PRESETS.filter((n) => n < hostThreads),
+      ...(form.cpu_limit > 0 ? [form.cpu_limit] : []),
+    ])
+  ).sort((a, b) => a - b);
+  const fpsOptions = Array.from(
+    new Set([
+      ...FPS_PRESETS,
+      ...(form.fps_limit > 0 ? [form.fps_limit] : []),
+    ])
+  ).sort((a, b) => a - b);
 
   const protonRunners = runners.filter((r) => r.kind === "ge-proton");
 
@@ -97,9 +165,112 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
     }
   };
 
+  const handleBrowseWorkingDir = async () => {
+    const selected = await openDialog({
+      multiple: false,
+      directory: true,
+      defaultPath: form.working_dir,
+      title: "Pilih Folder Kerja Game",
+    });
+    if (typeof selected === "string" && selected.length > 0) {
+      setForm({ ...form, working_dir: selected });
+    }
+  };
+
+  const handlePickCustomCover = async () => {
+    const selected = await openDialog({
+      multiple: false,
+      directory: false,
+      title: "Pilih Gambar Cover Game",
+      filters: [
+        {
+          name: "Gambar Cover",
+          extensions: ["png", "jpg", "jpeg", "webp"],
+        },
+      ],
+    });
+    if (typeof selected === "string" && selected.length > 0) {
+      setBusyAction("custom-cover");
+      try {
+        const updated = await api.setCustomGameCover(game.id, selected);
+        onGameUpdated(updated);
+        onNotify("Cover lokal berhasil dipasang.");
+      } catch (err) {
+        onNotify(String(err), true);
+      } finally {
+        setBusyAction(null);
+      }
+    }
+  };
+
+  const handleRunPrefixTool = async (tool: "winecfg" | "kill-wineserver") => {
+    setBusyAction(tool);
+    try {
+      await api.runPrefixTool(game.id, tool);
+      onNotify(
+        tool === "winecfg"
+          ? "Winecfg dibuka untuk prefix game ini."
+          : "Wineserver berhasil dihentikan."
+      );
+    } catch (err) {
+      onNotify(String(err), true);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleAutoBoost = async () => {
+    setBusyAction("auto-boost");
+    try {
+      const updated = await api.applyRecommendedBoost(game.id);
+      setForm(gameToForm(updated));
+      onGameUpdated(updated);
+      onNotify(
+        `Auto-Boost aktif untuk "${updated.name}" (Profil Ultra${
+          updated.low_vram_mode ? ", Hemat VRAM" : ""
+        }${updated.cpu_limit > 0 ? `, ${updated.cpu_limit} Thread` : ""}).`
+      );
+    } catch (err) {
+      onNotify(String(err), true);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleClearShaderCache = async () => {
+    setBusyAction("clear-cache");
+    try {
+      const freed = await api.clearShaderCache(game.id);
+      const preview = await api
+        .previewLaunchPlan(game.id, form)
+        .catch(() => null);
+      setLaunchPreview(preview);
+      onNotify(
+        freed > 0
+          ? `Cache shader dibersihkan (${formatBytes(freed)} dibebaskan).`
+          : "Cache shader sudah bersih."
+      );
+    } catch (err) {
+      onNotify(String(err), true);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleSave = async () => {
     try {
-      JSON.parse(form.custom_env_json || "{}");
+      const parsed: unknown = JSON.parse(form.custom_env_json || "{}");
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        Array.isArray(parsed)
+      ) {
+        onNotify(
+          'Format Variabel Environment harus berupa objek JSON, mis. {"KEY":"VALUE"}.',
+          true
+        );
+        return;
+      }
     } catch {
       onNotify("Format pengaturan tambahan (JSON) tidak valid.", true);
       return;
@@ -108,6 +279,7 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
     setSaving(true);
     try {
       const updated = await api.updateGameSettings(form);
+      setForm(gameToForm(updated));
       onGameUpdated(updated);
       onNotify("Pengaturan game disimpan.");
     } catch (err) {
@@ -230,54 +402,235 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
             />
           </div>
 
-          <div className="rounded-lg border border-zinc-800 bg-[#121215] p-4 space-y-3">
-            <h3 className="text-xs font-semibold text-zinc-200">
-              Kenyamanan & Performa
-            </h3>
+          <div className="rounded-lg border border-zinc-800 bg-[#121215] p-4 space-y-3.5">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-xs font-semibold text-zinc-100 flex items-center gap-1.5">
+                  <Zap className="w-3.5 h-3.5 text-amber-400" />
+                  Boost & Optimasi Performa
+                </h3>
+                {capabilities && (
+                  <p className="text-[11px] text-zinc-400 mt-0.5 flex flex-wrap items-center gap-1.5">
+                    <span>
+                      {capabilities.gpu_name ??
+                        capabilities.gpu_vendor.toUpperCase()}
+                      {capabilities.gpu_vram_mb
+                        ? ` (${Math.round(capabilities.gpu_vram_mb / 1024)} GB)`
+                        : ""}
+                    </span>
+                    <span>·</span>
+                    <span>{capabilities.cpu_threads} Thread</span>
+                    {capabilities.has_ntsync && (
+                      <>
+                        <span>·</span>
+                        <span className="text-emerald-400">NTSync</span>
+                      </>
+                    )}
+                  </p>
+                )}
+              </div>
 
-            {[
-              {
-                key: "use_gamemode" as const,
-                label: "Prioritaskan Performa (GameMode)",
-                note:
-                  capabilities && !capabilities.has_gamemode
-                    ? "Belum terpasang di sistem (opsional)"
-                    : "Fokuskan CPU & performa saat game berjalan",
-              },
-              {
-                key: "use_mangohud" as const,
-                label: "Tampilkan Info FPS (MangoHud)",
-                note:
-                  capabilities && !capabilities.has_mangohud
-                    ? "Belum terpasang di sistem (opsional)"
-                    : "Tampilkan FPS, suhu, dan beban GPU di layar",
-              },
-              {
-                key: "use_fsr" as const,
-                label: "Tajamkan Layar Penuh (FSR)",
-                note: "Jaga ketajaman gambar saat resolusi diturunkan",
-              },
-            ].map((item) => (
-              <label
-                key={item.key}
-                className="flex items-center justify-between gap-3 py-1 cursor-pointer"
+              <button
+                type="button"
+                disabled={busyAction !== null || saving}
+                onClick={() => void handleAutoBoost()}
+                className="px-2.5 py-1.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-[11px] font-semibold text-amber-300 flex items-center gap-1.5 shrink-0 transition disabled:opacity-50"
               >
-                <div>
-                  <div className="text-xs font-medium text-zinc-100">
-                    {item.label}
+                <Sparkles className="w-3.5 h-3.5" />
+                {busyAction === "auto-boost"
+                  ? "Mengoptimalkan..."
+                  : "Auto-Boost PC Ini"}
+              </button>
+            </div>
+
+            {launchPreview && launchPreview.warnings.length > 0 && (
+              <div className="rounded-md border border-amber-900/60 bg-amber-950/20 p-2.5 space-y-1">
+                {launchPreview.warnings.map((warn, idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-start gap-2 text-[11px] text-amber-200/90 leading-relaxed"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                    <span>{warn}</span>
                   </div>
-                  <div className="text-[11px] text-zinc-400">{item.note}</div>
+                ))}
+              </div>
+            )}
+
+            <div>
+              <div className="text-xs font-medium text-zinc-300 mb-1.5">
+                Profil Performa
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {[
+                  {
+                    id: "stock",
+                    label: "Standar",
+                    desc: "Default aman",
+                  },
+                  {
+                    id: "balanced",
+                    label: "Seimbang",
+                    desc: "NTSync + Cache",
+                  },
+                  {
+                    id: "ultra",
+                    label: "Boost Ultra",
+                    desc: "Low-Latency + Reflex",
+                  },
+                ].map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => setForm({ ...form, boost_profile: p.id })}
+                    className={`rounded-lg border px-2.5 py-2 text-left transition ${
+                      form.boost_profile === p.id
+                        ? "border-amber-500/60 bg-amber-500/10 text-zinc-100"
+                        : "border-zinc-800 bg-[#111113] text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+                    }`}
+                  >
+                    <div className="text-xs font-semibold">{p.label}</div>
+                    <div className="text-[10px] text-zinc-400 mt-0.5">
+                      {p.desc}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <label className="flex items-center justify-between gap-3 py-1 cursor-pointer">
+              <div>
+                <div className="text-xs font-medium text-zinc-100">
+                  Mode Hemat VRAM (Opsional)
                 </div>
-                <input
-                  type="checkbox"
-                  checked={form[item.key]}
+                <div className="text-[11px] text-zinc-400">
+                  Opsional &mdash; biarkan nonaktif agar game mendapat 100% VRAM
+                  penuh. Aktifkan hanya jika ingin membatasi VRAM yang
+                  dilaporkan ke game (~3 GB pada GPU 4 GB).
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={form.low_vram_mode}
+                onChange={(e) =>
+                  setForm({ ...form, low_vram_mode: e.target.checked })
+                }
+                className="w-4 h-4 accent-amber-400 shrink-0"
+              />
+            </label>
+
+            <div className="grid grid-cols-2 gap-3 pt-1">
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1">
+                  Batas FPS (Frame Pacing)
+                </label>
+                <select
+                  value={form.fps_limit}
                   onChange={(e) =>
-                    setForm({ ...form, [item.key]: e.target.checked })
+                    setForm({ ...form, fps_limit: Number(e.target.value) })
                   }
-                  className="w-4 h-4 accent-zinc-200 shrink-0"
-                />
-              </label>
-            ))}
+                  className="w-full rounded-lg bg-[#111113] border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-zinc-500"
+                >
+                  <option value={0}>Tanpa Batas</option>
+                  {fpsOptions.map((fps) => (
+                    <option key={fps} value={fps}>
+                      {fps === 60 ? "60 FPS (Stabil)" : `${fps} FPS`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-zinc-300 mb-1 flex items-center gap-1">
+                  <Cpu className="w-3 h-3 text-zinc-400" />
+                  Batas Thread CPU
+                </label>
+                <select
+                  value={form.cpu_limit}
+                  onChange={(e) =>
+                    setForm({ ...form, cpu_limit: Number(e.target.value) })
+                  }
+                  className="w-full rounded-lg bg-[#111113] border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-zinc-500"
+                >
+                  <option value={0}>Otomatis (Semua · {hostThreads}T)</option>
+                  {cpuOptions.map((threads) => (
+                    <option key={threads} value={threads}>
+                      {threads} Thread
+                      {threads === 16 && hostThreads >= 24
+                        ? " (Disarankan)"
+                        : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-zinc-800/80 space-y-2">
+              {[
+                {
+                  key: "use_gamemode" as const,
+                  label: "Prioritaskan Performa (GameMode)",
+                  note:
+                    capabilities && !capabilities.has_gamemode
+                      ? "Belum terpasang di sistem (opsional)"
+                      : "Fokuskan CPU & prioritas I/O saat game berjalan",
+                },
+                {
+                  key: "use_mangohud" as const,
+                  label: "Tampilkan Info FPS (MangoHud)",
+                  note:
+                    capabilities && !capabilities.has_mangohud
+                      ? "Belum terpasang di sistem (opsional)"
+                      : "Tampilkan FPS, frametime, VRAM, dan suhu GPU",
+                },
+                {
+                  key: "use_fsr" as const,
+                  label: "Tajamkan Layar Penuh (FSR)",
+                  note: "Jaga ketajaman gambar saat resolusi diturunkan",
+                },
+              ].map((item) => (
+                <label
+                  key={item.key}
+                  className="flex items-center justify-between gap-3 py-1 cursor-pointer"
+                >
+                  <div>
+                    <div className="text-xs font-medium text-zinc-100">
+                      {item.label}
+                    </div>
+                    <div className="text-[11px] text-zinc-400">{item.note}</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={form[item.key]}
+                    onChange={(e) =>
+                      setForm({ ...form, [item.key]: e.target.checked })
+                    }
+                    className="w-4 h-4 accent-zinc-200 shrink-0"
+                  />
+                </label>
+              ))}
+            </div>
+
+            <div className="pt-2.5 border-t border-zinc-800 flex items-center justify-between gap-3">
+              <div>
+                <div className="text-xs font-medium text-zinc-100">
+                  Cache Shader Lokal
+                </div>
+                <div className="text-[11px] text-zinc-400">
+                  {launchPreview
+                    ? `Ukuran saat ini: ${formatBytes(launchPreview.shader_cache_bytes)}`
+                    : "Shader disimpan per-game untuk mencegah stutter"}
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => void handleClearShaderCache()}
+                className="px-3 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 shrink-0 disabled:opacity-50"
+              >
+                {busyAction === "clear-cache" ? "Membersihkan..." : "Bersihkan"}
+              </button>
+            </div>
 
             <div className="pt-2.5 border-t border-zinc-800 flex items-center justify-between gap-3">
               <div>
@@ -302,21 +655,21 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
             <button
               type="button"
               onClick={handleOpenPrefix}
-              className="px-3 py-2 rounded-lg bg-[#121215] hover:bg-zinc-800 border border-zinc-800 text-xs font-medium text-zinc-200 flex items-center justify-center gap-2 transition"
+              className="px-3 py-2 rounded-lg bg-[#121215] hover:bg-zinc-800 border border-zinc-800 text-xs font-medium text-zinc-200 flex items-center justify-center gap-1.5 transition"
             >
               <FolderOpen className="w-3.5 h-3.5 text-zinc-400" />
-              Buka Folder Data
+              Folder Data
             </button>
 
             <button
               type="button"
               disabled={busyAction !== null}
               onClick={handleRefreshMetadata}
-              className="px-3 py-2 rounded-lg bg-[#121215] hover:bg-zinc-800 border border-zinc-800 text-xs font-medium text-zinc-200 flex items-center justify-center gap-2 transition"
+              className="px-3 py-2 rounded-lg bg-[#121215] hover:bg-zinc-800 border border-zinc-800 text-xs font-medium text-zinc-200 flex items-center justify-center gap-1.5 transition"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 text-zinc-400 ${
@@ -324,6 +677,16 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
                 }`}
               />
               Perbarui Cover
+            </button>
+
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              onClick={() => void handlePickCustomCover()}
+              className="px-3 py-2 rounded-lg bg-[#121215] hover:bg-zinc-800 border border-zinc-800 text-xs font-medium text-zinc-200 flex items-center justify-center gap-1.5 transition"
+            >
+              <ImagePlus className="w-3.5 h-3.5 text-zinc-400" />
+              Cover Lokal
             </button>
           </div>
 
@@ -359,6 +722,29 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
                     <button
                       type="button"
                       onClick={handleBrowseExe}
+                      className="px-3 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200"
+                    >
+                      Pilih
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-medium text-zinc-300 mb-1">
+                    Folder Kerja (Working Directory)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={form.working_dir}
+                      onChange={(e) =>
+                        setForm({ ...form, working_dir: e.target.value })
+                      }
+                      className="flex-1 rounded-lg bg-[#111113] border border-zinc-800 px-3 py-1.5 text-xs text-zinc-200 focus:outline-none focus:border-zinc-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleBrowseWorkingDir()}
                       className="px-3 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200"
                     >
                       Pilih
@@ -466,6 +852,27 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
                   />
                 </div>
 
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleRunPrefixTool("winecfg")}
+                    className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-zinc-200 flex items-center justify-center gap-1.5 disabled:opacity-50"
+                  >
+                    <Wrench className="w-3.5 h-3.5 text-zinc-400" />
+                    Buka Winecfg
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleRunPrefixTool("kill-wineserver")}
+                    className="px-3 py-1.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-medium text-zinc-200 flex items-center justify-center gap-1.5 disabled:opacity-50"
+                  >
+                    <Power className="w-3.5 h-3.5 text-zinc-400" />
+                    Hentikan Wineserver
+                  </button>
+                </div>
+
                 <div className="pt-2 border-t border-zinc-800 space-y-2">
                   <div className="text-xs font-medium text-zinc-300 flex items-center gap-1.5">
                     <Wrench className="w-3.5 h-3.5 text-zinc-400" />
@@ -510,15 +917,49 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={busyAction !== null}
-                  onClick={handleViewLog}
-                  className="w-full px-3 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-medium text-zinc-200 flex items-center justify-center gap-2"
-                >
-                  <FileText className="w-3.5 h-3.5 text-zinc-400" />
-                  Lihat Log Eksekusi Terakhir
-                </button>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={handleViewLog}
+                    className="px-3 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-medium text-zinc-200 flex items-center justify-center gap-2"
+                  >
+                    <FileText className="w-3.5 h-3.5 text-zinc-400" />
+                    Lihat Log Terakhir
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowLaunchPlan((v) => !v)}
+                    className="px-3 py-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-medium text-zinc-200 flex items-center justify-center gap-2"
+                  >
+                    <Terminal className="w-3.5 h-3.5 text-zinc-400" />
+                    {showLaunchPlan ? "Tutup Env Aktif" : "Inspeksi Env Aktif"}
+                  </button>
+                </div>
+
+                {showLaunchPlan && launchPreview && (
+                  <div className="rounded-lg border border-zinc-800 bg-[#111113] p-3 space-y-2 text-[11px] font-mono text-zinc-300">
+                    <div className="text-zinc-400 break-all">
+                      <span className="text-zinc-500">$ </span>
+                      {launchPreview.plan.program}{" "}
+                      {launchPreview.plan.args.join(" ")}
+                    </div>
+                    {launchPreview.detected_proxy_dlls.length > 0 && (
+                      <div className="text-emerald-400">
+                        Proxy DLL terdeteksi:{" "}
+                        {launchPreview.detected_proxy_dlls.join(", ")}
+                      </div>
+                    )}
+                    <div className="max-h-36 overflow-y-auto space-y-0.5 text-zinc-400 border-t border-zinc-800 pt-2">
+                      {Object.entries(launchPreview.plan.env).map(([k, v]) => (
+                        <div key={k} className="break-all">
+                          <span className="text-zinc-300">{k}</span>={v}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {logText !== null && (
                   <pre className="rounded-lg border border-zinc-800 bg-[#111113] p-3 text-[11px] font-mono text-zinc-400 max-h-36 overflow-y-auto whitespace-pre-wrap break-all">
@@ -539,35 +980,62 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
               />
               Hapus juga folder ruang game & data save
             </label>
-            <button
-              type="button"
-              disabled={busyAction !== null}
-              onClick={handleDelete}
-              className="w-full py-2 rounded-lg bg-red-950/50 hover:bg-red-900/60 border border-red-900/70 text-xs font-medium text-red-200 flex items-center justify-center gap-2 transition"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              Hapus Game dari Koleksi
-            </button>
+            {confirmDelete ? (
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={handleDelete}
+                  className="flex-1 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-semibold text-white flex items-center justify-center gap-1.5 transition"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Yakin Hapus Permanen?
+                </button>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  onClick={() => setConfirmDelete(false)}
+                  className="px-3.5 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-200 transition"
+                >
+                  Batal
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={busyAction !== null}
+                onClick={() => setConfirmDelete(true)}
+                className="w-full py-2 rounded-lg bg-red-950/50 hover:bg-red-900/60 border border-red-900/70 text-xs font-medium text-red-200 flex items-center justify-center gap-2 transition"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Hapus Game dari Koleksi
+              </button>
+            )}
           </div>
         </div>
 
-        <div className="px-5 py-3.5 border-t border-zinc-800 bg-[#121215] flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-1.5 rounded-lg border border-zinc-700 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
-          >
-            Tutup
-          </button>
-          <button
-            type="button"
-            disabled={saving}
-            onClick={handleSave}
-            className="px-4 py-1.5 rounded-lg bg-zinc-100 hover:bg-white disabled:opacity-50 text-xs font-semibold text-zinc-950 flex items-center gap-1.5"
-          >
-            <Save className="w-3.5 h-3.5" />
-            {saving ? "Menyimpan..." : "Simpan"}
-          </button>
+        <div className="px-5 py-3.5 border-t border-zinc-800 bg-[#121215] flex items-center justify-between gap-2">
+          <div className="text-[11px] text-amber-300/90">
+            {isDirty ? "Perubahan belum disimpan" : ""}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-1.5 rounded-lg border border-zinc-700 text-xs font-medium text-zinc-300 hover:bg-zinc-800"
+            >
+              Tutup
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={handleSave}
+              className="px-4 py-1.5 rounded-lg bg-zinc-100 hover:bg-white disabled:opacity-50 text-xs font-semibold text-zinc-950 flex items-center gap-1.5"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {saving ? "Menyimpan..." : "Simpan"}
+            </button>
+          </div>
         </div>
       </div>
     </div>

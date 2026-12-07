@@ -41,7 +41,10 @@ export const DropZone: React.FC<DropZoneProps> = ({
   const [showAdvancedPick, setShowAdvancedPick] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const activeRunnerId = selectedRunner || defaultRunner || null;
+  const activeRunnerId =
+    (selectedRunner && protonRunners.some((r) => r.id === selectedRunner)
+      ? selectedRunner
+      : defaultRunner) || null;
 
   const handleBrowse = async () => {
     if (disabled) return;

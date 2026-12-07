@@ -23,6 +23,10 @@ pub struct Game {
     pub use_esync: bool,
     pub use_fsync: bool,
     pub use_nvapi: bool,
+    pub boost_profile: String, // "stock" | "balanced" | "ultra"
+    pub fps_limit: u32,
+    pub cpu_limit: u32,
+    pub low_vram_mode: bool,
     pub custom_env_json: String,
     pub desktop_entry_path: Option<String>,
     pub created_at: i64,
@@ -44,7 +48,19 @@ pub struct GameSettingsUpdate {
     pub use_esync: bool,
     pub use_fsync: bool,
     pub use_nvapi: bool,
+    #[serde(default = "default_boost_profile")]
+    pub boost_profile: String,
+    #[serde(default)]
+    pub fps_limit: u32,
+    #[serde(default)]
+    pub cpu_limit: u32,
+    #[serde(default)]
+    pub low_vram_mode: bool,
     pub custom_env_json: String,
+}
+
+fn default_boost_profile() -> String {
+    "balanced".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,6 +70,8 @@ pub struct Runner {
     pub kind: String, // "ge-proton" | "umu"
     pub install_path: String,
     pub is_default: bool,
+    #[serde(default)]
+    pub is_managed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -134,6 +152,10 @@ impl Database {
                 use_esync INTEGER DEFAULT 1,
                 use_fsync INTEGER DEFAULT 1,
                 use_nvapi INTEGER DEFAULT 0,
+                boost_profile TEXT DEFAULT 'balanced',
+                fps_limit INTEGER DEFAULT 0,
+                cpu_limit INTEGER DEFAULT 0,
+                low_vram_mode INTEGER DEFAULT 0,
                 custom_env_json TEXT DEFAULT '{}',
                 desktop_entry_path TEXT,
                 created_at INTEGER NOT NULL,
@@ -161,6 +183,10 @@ impl Database {
             "ALTER TABLE games ADD COLUMN use_esync INTEGER DEFAULT 1",
             "ALTER TABLE games ADD COLUMN use_fsync INTEGER DEFAULT 1",
             "ALTER TABLE games ADD COLUMN use_nvapi INTEGER DEFAULT 0",
+            "ALTER TABLE games ADD COLUMN boost_profile TEXT DEFAULT 'balanced'",
+            "ALTER TABLE games ADD COLUMN fps_limit INTEGER DEFAULT 0",
+            "ALTER TABLE games ADD COLUMN cpu_limit INTEGER DEFAULT 0",
+            "ALTER TABLE games ADD COLUMN low_vram_mode INTEGER DEFAULT 0",
         ] {
             let _ = conn.execute(alter, []);
         }
@@ -187,12 +213,19 @@ impl Database {
             use_esync: row.get::<_, i64>(14)? != 0,
             use_fsync: row.get::<_, i64>(15)? != 0,
             use_nvapi: row.get::<_, i64>(16)? != 0,
-            custom_env_json: row
+            boost_profile: row
                 .get::<_, Option<String>>(17)?
+                .filter(|s| matches!(s.as_str(), "stock" | "balanced" | "ultra"))
+                .unwrap_or_else(|| "balanced".to_string()),
+            fps_limit: row.get::<_, Option<i64>>(18)?.unwrap_or(0).max(0) as u32,
+            cpu_limit: row.get::<_, Option<i64>>(19)?.unwrap_or(0).max(0) as u32,
+            low_vram_mode: row.get::<_, Option<i64>>(20)?.unwrap_or(0) != 0,
+            custom_env_json: row
+                .get::<_, Option<String>>(21)?
                 .unwrap_or_else(|| "{}".to_string()),
-            desktop_entry_path: row.get(18)?,
-            created_at: row.get(19)?,
-            last_played_at: row.get(20)?,
+            desktop_entry_path: row.get(22)?,
+            created_at: row.get(23)?,
+            last_played_at: row.get(24)?,
         })
     }
 
@@ -203,6 +236,7 @@ impl Database {
                 "SELECT id, name, install_type, exe_path, working_dir, prefix_path, runner_id,
                         cover_path, icon_path, launch_args, use_gamemode, use_mangohud,
                         use_fsr, dxvk_async, use_esync, use_fsync, use_nvapi,
+                        boost_profile, fps_limit, cpu_limit, low_vram_mode,
                         custom_env_json, desktop_entry_path, created_at, last_played_at
                  FROM games
                  ORDER BY COALESCE(last_played_at, created_at) DESC",
@@ -226,6 +260,7 @@ impl Database {
             "SELECT id, name, install_type, exe_path, working_dir, prefix_path, runner_id,
                     cover_path, icon_path, launch_args, use_gamemode, use_mangohud,
                     use_fsr, dxvk_async, use_esync, use_fsync, use_nvapi,
+                    boost_profile, fps_limit, cpu_limit, low_vram_mode,
                     custom_env_json, desktop_entry_path, created_at, last_played_at
              FROM games WHERE id = ?1",
             params![id],
@@ -237,17 +272,23 @@ impl Database {
 
     pub fn insert_game(&self, game: &Game) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let boost_profile = match game.boost_profile.as_str() {
+            "stock" | "balanced" | "ultra" => game.boost_profile.as_str(),
+            _ => "balanced",
+        };
         conn.execute(
             "INSERT INTO games (
                 id, name, install_type, exe_path, working_dir, prefix_path, runner_id,
                 cover_path, icon_path, launch_args, use_gamemode, use_mangohud,
                 use_fsr, dxvk_async, use_esync, use_fsync, use_nvapi,
+                boost_profile, fps_limit, cpu_limit, low_vram_mode,
                 custom_env_json, desktop_entry_path, created_at, last_played_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16, ?17,
-                ?18, ?19, ?20, ?21
+                ?18, ?19, ?20, ?21,
+                ?22, ?23, ?24, ?25
             )",
             params![
                 game.id,
@@ -267,6 +308,10 @@ impl Database {
                 i64::from(game.use_esync),
                 i64::from(game.use_fsync),
                 i64::from(game.use_nvapi),
+                boost_profile,
+                i64::from(game.fps_limit),
+                i64::from(game.cpu_limit),
+                i64::from(game.low_vram_mode),
                 game.custom_env_json,
                 game.desktop_entry_path,
                 game.created_at,
@@ -278,6 +323,23 @@ impl Database {
     }
 
     pub fn update_game_settings(&self, update: &GameSettingsUpdate) -> Result<Game, String> {
+        let boost_profile = match update.boost_profile.as_str() {
+            "stock" | "balanced" | "ultra" => update.boost_profile.as_str(),
+            _ => "balanced",
+        };
+        let normalized_env = if update.custom_env_json.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            let parsed: serde_json::Value = serde_json::from_str(&update.custom_env_json)
+                .map_err(|_| "Format Variabel Environment (JSON) tidak valid.".to_string())?;
+            if !parsed.is_object() {
+                return Err(
+                    "Format Variabel Environment harus berupa objek JSON, mis. {\"KEY\":\"VALUE\"}."
+                        .to_string(),
+                );
+            }
+            update.custom_env_json.clone()
+        };
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             conn.execute(
@@ -294,7 +356,11 @@ impl Database {
                     use_esync = ?11,
                     use_fsync = ?12,
                     use_nvapi = ?13,
-                    custom_env_json = ?14
+                    boost_profile = ?14,
+                    fps_limit = ?15,
+                    cpu_limit = ?16,
+                    low_vram_mode = ?17,
+                    custom_env_json = ?18
                  WHERE id = ?1",
                 params![
                     update.id,
@@ -310,7 +376,11 @@ impl Database {
                     i64::from(update.use_esync),
                     i64::from(update.use_fsync),
                     i64::from(update.use_nvapi),
-                    update.custom_env_json,
+                    boost_profile,
+                    i64::from(update.fps_limit),
+                    i64::from(update.cpu_limit),
+                    i64::from(update.low_vram_mode),
+                    normalized_env,
                 ],
             )
             .map_err(|e| format!("Gagal mengupdate pengaturan game: {}", e))?;
@@ -383,6 +453,7 @@ impl Database {
                     kind: row.get(2)?,
                     install_path: row.get(3)?,
                     is_default: row.get::<_, i64>(4)? != 0,
+                    is_managed: false,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -406,6 +477,7 @@ impl Database {
                     kind: row.get(2)?,
                     install_path: row.get(3)?,
                     is_default: row.get::<_, i64>(4)? != 0,
+                    is_managed: false,
                 })
             },
         )
@@ -428,6 +500,7 @@ impl Database {
                     kind: row.get(2)?,
                     install_path: row.get(3)?,
                     is_default: row.get::<_, i64>(4)? != 0,
+                    is_managed: false,
                 })
             },
         )
@@ -593,6 +666,10 @@ mod tests {
             use_esync: true,
             use_fsync: true,
             use_nvapi: false,
+            boost_profile: "balanced".to_string(),
+            fps_limit: 0,
+            cpu_limit: 0,
+            low_vram_mode: false,
             custom_env_json: "{}".to_string(),
             desktop_entry_path: None,
             created_at: 1_700_000_000,
@@ -627,6 +704,10 @@ mod tests {
                 use_esync: true,
                 use_fsync: false,
                 use_nvapi: true,
+                boost_profile: "ultra".to_string(),
+                fps_limit: 60,
+                cpu_limit: 16,
+                low_vram_mode: true,
                 custom_env_json: "{\"WINEDLLOVERRIDES\":\"winhttp=n,b\"}".to_string(),
             })
             .expect("update");
@@ -636,6 +717,10 @@ mod tests {
         assert!(updated.dxvk_async);
         assert!(updated.use_nvapi);
         assert!(!updated.use_fsync);
+        assert_eq!(updated.boost_profile, "ultra");
+        assert_eq!(updated.fps_limit, 60);
+        assert_eq!(updated.cpu_limit, 16);
+        assert!(updated.low_vram_mode);
 
         db.touch_last_played("game-1", 1_700_000_999).expect("touch");
         let fetched = db.get_game("game-1").expect("get").expect("exists");
@@ -655,6 +740,7 @@ mod tests {
             kind: "ge-proton".to_string(),
             install_path: "/runners/GE-Proton9-25".to_string(),
             is_default: true,
+            is_managed: true,
         };
         let r2 = Runner {
             id: "GE-Proton9-27".to_string(),
@@ -662,6 +748,7 @@ mod tests {
             kind: "ge-proton".to_string(),
             install_path: "/runners/GE-Proton9-27".to_string(),
             is_default: false,
+            is_managed: true,
         };
         db.upsert_runner(&r1).expect("insert r1");
         db.upsert_runner(&r2).expect("insert r2");
@@ -685,5 +772,86 @@ mod tests {
         let loaded = db.get_settings().expect("reload settings");
         assert_eq!(loaded.steamgriddb_api_key, "test-key-123");
         assert!(loaded.default_mangohud);
+    }
+
+    #[test]
+    fn test_legacy_schema_migration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("legacy.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE games (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    install_type TEXT NOT NULL,
+                    exe_path TEXT NOT NULL,
+                    working_dir TEXT NOT NULL,
+                    prefix_path TEXT NOT NULL,
+                    runner_id TEXT NOT NULL,
+                    cover_path TEXT,
+                    icon_path TEXT,
+                    launch_args TEXT DEFAULT '',
+                    use_gamemode INTEGER DEFAULT 1,
+                    use_mangohud INTEGER DEFAULT 0,
+                    use_fsr INTEGER DEFAULT 1,
+                    dxvk_async INTEGER DEFAULT 0,
+                    use_esync INTEGER DEFAULT 1,
+                    use_fsync INTEGER DEFAULT 1,
+                    use_nvapi INTEGER DEFAULT 0,
+                    custom_env_json TEXT DEFAULT '{}',
+                    desktop_entry_path TEXT,
+                    created_at INTEGER NOT NULL,
+                    last_played_at INTEGER
+                );
+                INSERT INTO games (id, name, install_type, exe_path, working_dir, prefix_path, runner_id, created_at)
+                VALUES ('fc27', 'EA SPORTS FC 27', 'portable', '/games/FC27.exe', '/games', '/pfx/fc27', 'proton-cachyos-slr', 1700000000);",
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_path).expect("migrate legacy db");
+        let game = db.get_game("fc27").unwrap().expect("legacy game exists");
+        assert_eq!(game.name, "EA SPORTS FC 27");
+        assert_eq!(game.boost_profile, "balanced");
+        assert_eq!(game.fps_limit, 0);
+        assert_eq!(game.cpu_limit, 0);
+        assert!(!game.low_vram_mode);
+    }
+
+    #[test]
+    fn test_update_game_settings_rejects_invalid_or_non_object_env_json() {
+        let db = Database::open_in_memory().unwrap();
+        let game = sample_game("env-check");
+        db.insert_game(&game).unwrap();
+
+        let make_update = |json: &str| GameSettingsUpdate {
+            id: game.id.clone(),
+            name: game.name.clone(),
+            exe_path: game.exe_path.clone(),
+            working_dir: game.working_dir.clone(),
+            runner_id: game.runner_id.clone(),
+            launch_args: game.launch_args.clone(),
+            use_gamemode: true,
+            use_mangohud: false,
+            use_fsr: false,
+            dxvk_async: false,
+            use_esync: true,
+            use_fsync: true,
+            use_nvapi: false,
+            boost_profile: "ultra".to_string(),
+            fps_limit: 0,
+            cpu_limit: 0,
+            low_vram_mode: false,
+            custom_env_json: json.to_string(),
+        };
+
+        assert!(db.update_game_settings(&make_update("[1,2,3]")).is_err());
+        assert!(db.update_game_settings(&make_update("\"string\"")).is_err());
+        assert!(db.update_game_settings(&make_update("{bad")).is_err());
+
+        // Empty string normalizes cleanly to "{}"
+        let ok = db.update_game_settings(&make_update("   ")).unwrap();
+        assert_eq!(ok.custom_env_json, "{}");
     }
 }

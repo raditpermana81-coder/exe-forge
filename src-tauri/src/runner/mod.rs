@@ -140,13 +140,28 @@ pub async fn fetch_available_releases(kind: &str) -> Result<Vec<RemoteRelease>, 
     Ok(items)
 }
 
+/// Marks whether a runner is managed inside ExeForge's own `runners_dir` (and thus removable).
+pub fn annotate_runner_managed(runner: &mut Runner, paths: &AppPaths) {
+    runner.is_managed = Path::new(&runner.install_path).starts_with(&paths.runners_dir);
+}
+
+/// Marks `is_managed` across a slice of runners.
+pub fn annotate_managed_runners(runners: &mut [Runner], paths: &AppPaths) {
+    for r in runners.iter_mut() {
+        annotate_runner_managed(r, paths);
+    }
+}
+
 /// Checks local & system paths for `umu-run` and installed GE-Proton runners.
 /// Also discovers pre-existing Steam compatibility tools if none are registered yet.
 pub fn check_bootstrap_status(db: &Database, paths: &AppPaths) -> Result<RunnerBootstrapStatus, String> {
     discover_local_runners(db, paths)?;
 
     let umu_path = resolve_umu_binary(db, paths).map(|p| p.to_string_lossy().to_string());
-    let default_proton = db.get_default_runner("ge-proton")?;
+    let mut default_proton = db.get_default_runner("ge-proton")?;
+    if let Some(ref mut r) = default_proton {
+        annotate_runner_managed(r, paths);
+    }
 
     let has_umu = umu_path.is_some();
     let has_proton = default_proton
@@ -162,10 +177,32 @@ pub fn check_bootstrap_status(db: &Database, paths: &AppPaths) -> Result<RunnerB
     })
 }
 
-/// Scans `~/.local/share/exeforge/runners` and `~/.local/share/Steam/compatibilitytools.d`
-/// to register any valid GE-Proton or UMU installations not yet in SQLite.
+/// Scans `~/.local/share/exeforge/runners`, `~/.local/share/Steam/compatibilitytools.d`,
+/// and `/usr/share/steam/compatibilitytools.d` to prune missing runners and register
+/// any valid GE-Proton or UMU installations not yet in SQLite.
 pub fn discover_local_runners(db: &Database, paths: &AppPaths) -> Result<(), String> {
-    let existing = db.list_runners()?;
+    let mut removed_kinds: Vec<String> = Vec::new();
+    for r in db.list_runners()? {
+        if !Path::new(&r.install_path).exists() {
+            let _ = db.delete_runner(&r.id);
+            if !removed_kinds.contains(&r.kind) {
+                removed_kinds.push(r.kind);
+            }
+        }
+    }
+
+    if !removed_kinds.is_empty() {
+        let remaining = db.list_runners()?;
+        for kind in removed_kinds {
+            let kind_runners: Vec<&Runner> =
+                remaining.iter().filter(|r| r.kind == kind).collect();
+            if !kind_runners.is_empty() && !kind_runners.iter().any(|r| r.is_default) {
+                let _ = db.set_default_runner(&kind_runners[0].id);
+            }
+        }
+    }
+
+    let mut existing = db.list_runners()?;
 
     // Scan ExeForge runners directory for GE-Proton* and umu-run
     if paths.runners_dir.exists() {
@@ -178,13 +215,17 @@ pub fn discover_local_runners(db: &Database, paths: &AppPaths) -> Result<(), Str
                         && !existing.iter().any(|r| r.id == name)
                     {
                         let has_default_proton = db.get_default_runner("ge-proton")?.is_some();
-                        let _ = db.upsert_runner(&Runner {
+                        let runner = Runner {
                             id: name.clone(),
                             name,
                             kind: "ge-proton".to_string(),
                             install_path: path.to_string_lossy().to_string(),
                             is_default: !has_default_proton,
-                        });
+                            is_managed: true,
+                        };
+                        if db.upsert_runner(&runner).is_ok() {
+                            existing.push(runner);
+                        }
                     }
                 }
             }
@@ -192,36 +233,55 @@ pub fn discover_local_runners(db: &Database, paths: &AppPaths) -> Result<(), Str
 
         if let Some(umu_bin) = find_umu_in_dir(&paths.runners_dir) {
             if !existing.iter().any(|r| r.kind == "umu") {
-                let _ = db.upsert_runner(&Runner {
+                let runner = Runner {
                     id: "umu-local".to_string(),
                     name: "UMU-Launcher (Local)".to_string(),
                     kind: "umu".to_string(),
                     install_path: umu_bin.to_string_lossy().to_string(),
                     is_default: true,
-                });
+                    is_managed: true,
+                };
+                if db.upsert_runner(&runner).is_ok() {
+                    existing.push(runner);
+                }
             }
         }
     }
 
-    // Also inspect Steam compatibilitytools.d if user still has no Proton registered
-    if db.get_default_runner("ge-proton")?.is_none() {
-        if let Some(home) = dirs::home_dir() {
-            let steam_compat = home.join(".local/share/Steam/compatibilitytools.d");
-            if steam_compat.exists() {
-                if let Ok(entries) = fs::read_dir(steam_compat) {
-                    for entry in entries.flatten() {
-                        let path = entry.path();
-                        if path.is_dir() && path.join("proton").exists() {
-                            let name = entry.file_name().to_string_lossy().to_string();
-                            let _ = db.upsert_runner(&Runner {
-                                id: name.clone(),
-                                name,
-                                kind: "ge-proton".to_string(),
-                                install_path: path.to_string_lossy().to_string(),
-                                is_default: true,
-                            });
-                            break;
-                        }
+    // Also inspect user & system Steam compatibilitytools.d (e.g. GE-Proton, proton-cachyos)
+    let mut compat_dirs = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        compat_dirs.push(home.join(".local/share/Steam/compatibilitytools.d"));
+    }
+    compat_dirs.push(PathBuf::from("/usr/share/steam/compatibilitytools.d"));
+
+    for steam_compat in compat_dirs {
+        if !steam_compat.exists() {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(steam_compat) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() && path.join("proton").exists() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    let install_path = path.to_string_lossy().to_string();
+                    if existing
+                        .iter()
+                        .any(|r| r.id == name || r.install_path == install_path)
+                    {
+                        continue;
+                    }
+                    let has_default_proton = db.get_default_runner("ge-proton")?.is_some();
+                    let runner = Runner {
+                        id: name.clone(),
+                        name,
+                        kind: "ge-proton".to_string(),
+                        install_path,
+                        is_default: !has_default_proton,
+                        is_managed: false,
+                    };
+                    if db.upsert_runner(&runner).is_ok() {
+                        existing.push(runner);
                     }
                 }
             }
@@ -430,6 +490,7 @@ pub async fn download_and_install_release(
         kind: release.kind.clone(),
         install_path: installed_path.to_string_lossy().to_string(),
         is_default: is_first_of_kind || release.kind == "umu",
+        is_managed: true,
     };
 
     db.upsert_runner(&runner)?;
@@ -531,4 +592,51 @@ pub async fn bootstrap_missing_runners(
     }
 
     check_bootstrap_status(db, paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_discover_local_runners_prunes_stale_and_promotes_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::from_data_dir(tmp.path());
+        paths.ensure_dirs().unwrap();
+        let db = Database::open_in_memory().unwrap();
+
+        let valid_proton = paths.runners_dir.join("GE-Proton9-27");
+        fs::create_dir_all(&valid_proton).unwrap();
+        File::create(valid_proton.join("proton")).unwrap();
+
+        db.upsert_runner(&Runner {
+            id: "GE-Proton-Missing".to_string(),
+            name: "GE-Proton-Missing".to_string(),
+            kind: "ge-proton".to_string(),
+            install_path: tmp.path().join("does-not-exist").to_string_lossy().to_string(),
+            is_default: true,
+            is_managed: true,
+        })
+        .unwrap();
+
+        db.upsert_runner(&Runner {
+            id: "GE-Proton9-27".to_string(),
+            name: "GE-Proton9-27".to_string(),
+            kind: "ge-proton".to_string(),
+            install_path: valid_proton.to_string_lossy().to_string(),
+            is_default: false,
+            is_managed: true,
+        })
+        .unwrap();
+
+        discover_local_runners(&db, &paths).unwrap();
+
+        let runners = db.list_runners().unwrap();
+        assert!(runners.iter().all(|r| r.id != "GE-Proton-Missing"));
+        let kept = runners
+            .iter()
+            .find(|r| r.id == "GE-Proton9-27")
+            .expect("valid runner kept");
+        assert!(kept.is_default);
+    }
 }

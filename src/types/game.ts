@@ -19,6 +19,10 @@ export interface Game {
   use_esync: boolean;
   use_fsync: boolean;
   use_nvapi: boolean;
+  boost_profile: "stock" | "balanced" | "ultra" | string;
+  fps_limit: number;
+  cpu_limit: number;
+  low_vram_mode: boolean;
   custom_env_json: string;
   desktop_entry_path: string | null;
   created_at: number;
@@ -39,6 +43,10 @@ export interface GameSettingsUpdate {
   use_esync: boolean;
   use_fsync: boolean;
   use_nvapi: boolean;
+  boost_profile: "stock" | "balanced" | "ultra" | string;
+  fps_limit: number;
+  cpu_limit: number;
+  low_vram_mode: boolean;
   custom_env_json: string;
 }
 
@@ -48,6 +56,7 @@ export interface Runner {
   kind: "ge-proton" | "umu" | string;
   install_path: string;
   is_default: boolean;
+  is_managed?: boolean;
 }
 
 export interface RemoteRelease {
@@ -71,10 +80,32 @@ export interface RunnerBootstrapStatus {
 export interface SystemCapabilities {
   has_gamemode: boolean;
   has_mangohud: boolean;
+  has_gamescope: boolean;
   has_vulkaninfo: boolean;
   has_winetricks: boolean;
   has_umu_system: boolean;
   has_iso_tools: boolean;
+  has_ntsync: boolean;
+  gpu_vendor: "nvidia" | "amd" | "intel" | "unknown" | string;
+  gpu_name: string | null;
+  gpu_vram_mb: number | null;
+  cpu_threads: number;
+  cpu_core_order?: number[];
+  is_low_vram: boolean;
+}
+
+export interface LaunchPlan {
+  program: string;
+  args: string[];
+  env: Record<string, string>;
+  working_dir: string;
+}
+
+export interface LaunchPlanPreview {
+  plan: LaunchPlan;
+  detected_proxy_dlls: string[];
+  shader_cache_bytes: number;
+  warnings: string[];
 }
 
 export interface AppSettings {
@@ -283,4 +314,31 @@ export const api = {
     isTauriRuntime()
       ? invoke<void>("open_prefix_folder", { gameId })
       : previewApi.openPrefixFolder(),
+  cancelInstallCleanup: (gameId: string) =>
+    isTauriRuntime()
+      ? invoke<void>("cancel_install_cleanup", { gameId })
+      : previewApi.cancelInstallCleanup(gameId),
+  setCustomGameCover: (gameId: string, sourceImagePath: string) =>
+    isTauriRuntime()
+      ? invoke<Game>("set_custom_game_cover", { gameId, sourceImagePath })
+      : previewApi.setCustomGameCover(gameId, sourceImagePath),
+  runPrefixTool: (gameId: string, tool: "winecfg" | "kill-wineserver") =>
+    isTauriRuntime()
+      ? invoke<void>("run_prefix_tool", { gameId, tool })
+      : previewApi.runPrefixTool(gameId, tool),
+  previewLaunchPlan: (gameId: string, draft?: GameSettingsUpdate) =>
+    isTauriRuntime()
+      ? invoke<LaunchPlanPreview>("preview_launch_plan", {
+          gameId,
+          draft: draft ?? null,
+        })
+      : previewApi.previewLaunchPlan(gameId, draft),
+  applyRecommendedBoost: (gameId: string) =>
+    isTauriRuntime()
+      ? invoke<Game>("apply_recommended_boost", { gameId })
+      : previewApi.applyRecommendedBoost(gameId),
+  clearShaderCache: (gameId: string) =>
+    isTauriRuntime()
+      ? invoke<number>("clear_shader_cache", { gameId })
+      : previewApi.clearShaderCache(gameId),
 };

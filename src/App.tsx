@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Boxes,
@@ -53,14 +53,17 @@ export function App() {
   const [typeFilter, setTypeFilter] = useState<"all" | "installer" | "portable">(
     "all"
   );
+  const [sortBy, setSortBy] = useState<"recent" | "newest" | "name">("recent");
   const [dropMode, setDropMode] = useState<"installer" | "portable">(
     "installer"
   );
   const [selectedGame, setSelectedGame] = useState<Game | null>(null);
+  const [boostingId, setBoostingId] = useState<string | null>(null);
   const [runnerModalOpen, setRunnerModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
   const [bootstrappingBanner, setBootstrappingBanner] = useState(false);
+  const didAutoBootstrapRef = useRef(false);
 
   const [toast, setToast] = useState<{ text: string; isError: boolean } | null>(
     null
@@ -139,6 +142,13 @@ export function App() {
                 customName || null,
                 runnerId
               );
+        if (
+          mode === "installer" &&
+          result.candidates.length === 1 &&
+          result.candidates[0].path === filePath
+        ) {
+          setInstallMode("portable");
+        }
         setInspection(result);
         setInstallPhase("review");
       } catch (err) {
@@ -251,7 +261,27 @@ export function App() {
     }
   };
 
-  const handleQuickBootstrap = async () => {
+  const handleBoostGame = async (gameId: string) => {
+    setBoostingId(gameId);
+    try {
+      const updated = await api.applyRecommendedBoost(gameId);
+      setGames((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
+      setSelectedGame((curr) => (curr?.id === updated.id ? updated : curr));
+      const notes = [
+        "Boost Ultra",
+        updated.low_vram_mode ? "Hemat VRAM" : null,
+        updated.cpu_limit > 0 ? `${updated.cpu_limit} Thread` : null,
+        updated.use_gamemode ? "GameMode" : null,
+      ].filter(Boolean);
+      notify(`"${updated.name}" dioptimalkan (${notes.join(" · ")}).`);
+    } catch (err) {
+      notify(String(err), true);
+    } finally {
+      setBoostingId(null);
+    }
+  };
+
+  const handleQuickBootstrap = useCallback(async () => {
     setBootstrappingBanner(true);
     try {
       const status = await api.bootstrapRunners();
@@ -264,17 +294,46 @@ export function App() {
     } finally {
       setBootstrappingBanner(false);
     }
-  };
+  }, [notify]);
+
+  useEffect(() => {
+    if (
+      isTauriRuntime() &&
+      bootstrapStatus?.needs_bootstrap &&
+      settings.auto_bootstrap_runners &&
+      !bootstrappingBanner &&
+      !didAutoBootstrapRef.current
+    ) {
+      didAutoBootstrapRef.current = true;
+      void handleQuickBootstrap();
+    }
+  }, [
+    bootstrapStatus,
+    settings.auto_bootstrap_runners,
+    bootstrappingBanner,
+    handleQuickBootstrap,
+  ]);
 
   const filteredGames = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    return games.filter((g) => {
+    const list = games.filter((g) => {
       const matchSearch = !q || g.name.toLowerCase().includes(q);
       const matchType =
         typeFilter === "all" || g.install_type === typeFilter;
       return matchSearch && matchType;
     });
-  }, [games, searchQuery, typeFilter]);
+    return [...list].sort((a, b) => {
+      if (sortBy === "name") {
+        return a.name.localeCompare(b.name);
+      }
+      if (sortBy === "newest") {
+        return b.created_at - a.created_at;
+      }
+      const ta = a.last_played_at ?? a.created_at;
+      const tb = b.last_played_at ?? b.created_at;
+      return tb - ta;
+    });
+  }, [games, searchQuery, typeFilter, sortBy]);
 
   return (
     <div className="min-h-screen bg-[#111113] text-zinc-100 flex flex-col">
@@ -458,10 +517,21 @@ export function App() {
 
         <section className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
               <h2 className="text-sm font-semibold text-zinc-200">
                 Koleksi Game ({filteredGames.length})
               </h2>
+              {capabilities && (capabilities.gpu_name || capabilities.has_ntsync) && (
+                <span className="px-2 py-0.5 rounded-md bg-[#161619] border border-zinc-800 text-[11px] text-zinc-400">
+                  {capabilities.gpu_name
+                    ? capabilities.gpu_name.replace(/^NVIDIA GeForce\s+/i, "")
+                    : capabilities.gpu_vendor.toUpperCase()}
+                  {capabilities.gpu_vram_mb
+                    ? ` ${Math.round(capabilities.gpu_vram_mb / 1024)}GB`
+                    : ""}
+                  {capabilities.has_ntsync ? " · NTSync" : ""}
+                </span>
+              )}
               {runningIds.length > 0 && (
                 <span className="text-xs text-emerald-400">
                   {runningIds.length} sedang berjalan
@@ -470,25 +540,40 @@ export function App() {
             </div>
 
             {games.length > 0 && (
-              <div className="inline-flex rounded-lg bg-[#161619] p-1 border border-zinc-800 text-xs">
-                {[
-                  { id: "all" as const, label: "Semua" },
-                  { id: "installer" as const, label: "Terpasang" },
-                  { id: "portable" as const, label: "Portable" },
-                ].map((f) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => setTypeFilter(f.id)}
-                    className={`px-2.5 py-1 rounded-md font-medium transition ${
-                      typeFilter === f.id
-                        ? "bg-zinc-800 text-zinc-100"
-                        : "text-zinc-400 hover:text-zinc-200"
-                    }`}
-                  >
-                    {f.label}
-                  </button>
-                ))}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex rounded-lg bg-[#161619] p-1 border border-zinc-800 text-xs">
+                  {[
+                    { id: "all" as const, label: "Semua" },
+                    { id: "installer" as const, label: "Terpasang" },
+                    { id: "portable" as const, label: "Portable" },
+                  ].map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setTypeFilter(f.id)}
+                      className={`px-2.5 py-1 rounded-md font-medium transition ${
+                        typeFilter === f.id
+                          ? "bg-zinc-800 text-zinc-100"
+                          : "text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+
+                <select
+                  value={sortBy}
+                  onChange={(e) =>
+                    setSortBy(e.target.value as "recent" | "newest" | "name")
+                  }
+                  aria-label="Urutkan koleksi"
+                  className="bg-[#161619] border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs text-zinc-300 focus:outline-none focus:border-zinc-600"
+                >
+                  <option value="recent">Terakhir Dimainkan</option>
+                  <option value="newest">Terbaru Ditambahkan</option>
+                  <option value="name">Nama (A–Z)</option>
+                </select>
               </div>
             )}
           </div>
@@ -496,8 +581,10 @@ export function App() {
           <GameGrid
             games={filteredGames}
             runningIds={runningIds}
+            boostingId={boostingId}
             onLaunch={handleLaunchGame}
             onStop={handleStopGame}
+            onBoost={(id) => void handleBoostGame(id)}
             onOpenSettings={setSelectedGame}
           />
         </section>
@@ -515,6 +602,10 @@ export function App() {
         defaultDesktopShortcut={settings.auto_desktop_shortcut}
         onFinalize={handleFinalizeInstall}
         onClose={() => {
+          if (inspection && installPhase !== "finalizing") {
+            void api.cancelInstallCleanup(inspection.game_id).catch(() => {});
+          }
+          setInspection(null);
           setInstallOpen(false);
           clearInstallLogs();
         }}
