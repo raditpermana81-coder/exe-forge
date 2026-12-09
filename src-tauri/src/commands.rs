@@ -68,10 +68,27 @@ pub fn delete_game(
             let _ = desktop_entry::remove_desktop_entry(&desktop);
         }
         if let Some(cover) = game.cover_path {
-            let _ = fs::remove_file(cover);
+            let cover_p = Path::new(&cover);
+            if cover_p.starts_with(&state.paths.covers_dir) {
+                let _ = fs::remove_file(cover_p);
+            }
         }
+        metadata::remove_old_covers(&state.paths.covers_dir, &id);
         if let Some(icon) = game.icon_path {
-            let _ = fs::remove_file(icon);
+            let icon_p = Path::new(&icon);
+            if icon_p.starts_with(&state.paths.icons_dir) {
+                let _ = fs::remove_file(icon_p);
+            }
+        }
+        for suffix in ["log", "install.log", "winetricks.log"] {
+            let log_file = if suffix == "log" {
+                state.paths.logs_dir.join(format!("{}.log", id))
+            } else {
+                state.paths.logs_dir.join(format!("{}-{}", id, suffix))
+            };
+            if log_file.is_file() {
+                let _ = fs::remove_file(log_file);
+            }
         }
         if delete_prefix {
             let prefix = Path::new(&game.prefix_path);
@@ -147,6 +164,14 @@ pub async fn run_game_winetricks(
     game_id: String,
     verbs: Vec<String>,
 ) -> Result<(), String> {
+    if verbs.is_empty() {
+        return Ok(());
+    }
+    let sanitized_verbs = scanner::sanitize_winetricks_verbs(&verbs);
+    if sanitized_verbs.is_empty() {
+        return Err("Kode winetricks tidak valid.".to_string());
+    }
+
     let game = state
         .db
         .get_game(&game_id)?
@@ -158,6 +183,8 @@ pub async fn run_game_winetricks(
         .ok_or_else(|| "Runner GE-Proton tidak ditemukan".to_string())?;
     let umu_bin = runner::resolve_umu_binary(&state.db, &state.paths);
     let prefix = Path::new(&game.prefix_path).to_path_buf();
+    let prefix_for_rec = prefix.clone();
+    let verbs_for_run = sanitized_verbs.clone();
     let proton = Path::new(&runner.install_path).to_path_buf();
     let log_path = state.paths.logs_dir.join(format!("{}-winetricks.log", game_id));
 
@@ -168,12 +195,15 @@ pub async fn run_game_winetricks(
             umu_bin.as_deref(),
             &proton,
             &prefix,
-            &verbs,
+            &verbs_for_run,
             &log_path,
         )
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+
+    scanner::record_installed_verbs_in_prefix(&prefix_for_rec, &sanitized_verbs);
+    Ok(())
 }
 
 #[tauri::command]
@@ -341,7 +371,8 @@ pub fn read_game_log(state: State<'_, AppState>, game_id: String) -> Result<Stri
     if !path.exists() {
         return Ok("Belum ada log eksekusi untuk game ini.".to_string());
     }
-    let content = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+    let content = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = content.lines().collect();
     let start = lines.len().saturating_sub(200);
     Ok(lines[start..].join("\n"))
@@ -399,7 +430,13 @@ pub fn set_custom_game_cover(
     fs::create_dir_all(&state.paths.covers_dir)
         .map_err(|e| format!("Gagal membuat folder cover: {}", e))?;
 
-    let dest = state.paths.covers_dir.join(format!("{}.{}", game_id, ext));
+    metadata::remove_old_covers(&state.paths.covers_dir, &game_id);
+    let dest = state.paths.covers_dir.join(format!(
+        "{}-{}.{}",
+        game_id,
+        chrono::Utc::now().timestamp_millis(),
+        ext
+    ));
     fs::copy(src, &dest).map_err(|e| format!("Gagal menyalin gambar cover: {}", e))?;
     let dest_str = dest.to_string_lossy().to_string();
 

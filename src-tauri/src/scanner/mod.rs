@@ -35,14 +35,35 @@ pub struct PreLaunchStatusEvent {
     pub is_warning: bool,
 }
 
-/// Detects the available runtime dependency installer (`winetricks`, `protontricks`, or `umu-run winetricks`).
+/// Sanitizes user- or scanner-supplied winetricks verbs, stripping blanks and rejecting
+/// leading-dash option injection or shell/path metacharacters.
+pub fn sanitize_winetricks_verbs(verbs: &[String]) -> Vec<String> {
+    verbs
+        .iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('-') {
+                return None;
+            }
+            if trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '=' | '.'))
+            {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Detects the available runtime dependency installer (`umu-run winetricks` preferred inside steamrt4,
+/// falling back to system `winetricks`).
 pub fn detect_runtime_installer_tool(umu_bin: Option<&Path>) -> Option<String> {
-    if find_executable_in_path("winetricks").is_some() {
-        Some("winetricks".to_string())
-    } else if find_executable_in_path("protontricks").is_some() {
-        Some("protontricks".to_string())
-    } else if umu_bin.is_some() {
+    if umu_bin.is_some() {
         Some("umu-run winetricks".to_string())
+    } else if find_executable_in_path("winetricks").is_some() {
+        Some("winetricks".to_string())
     } else {
         None
     }
@@ -133,5 +154,33 @@ pub fn record_installed_verbs_in_prefix(prefix_path: &Path, verbs: &[String]) {
         for v in to_append {
             let _ = writeln!(f, "{}", v);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_winetricks_verbs_filters_unsafe_tokens() {
+        let raw = vec![
+            " vcrun2022 ".to_string(),
+            "".to_string(),
+            "--gui".to_string(),
+            "-q".to_string(),
+            "d3dcompiler_47".to_string(),
+            "bad;rm -rf /".to_string(),
+            "win10".to_string(),
+            "font_smooth=rgb".to_string(),
+        ];
+        assert_eq!(
+            sanitize_winetricks_verbs(&raw),
+            vec![
+                "vcrun2022".to_string(),
+                "d3dcompiler_47".to_string(),
+                "win10".to_string(),
+                "font_smooth=rgb".to_string(),
+            ]
+        );
     }
 }

@@ -1,10 +1,16 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use goblin::pe::PE;
 use serde::{Deserialize, Serialize};
+
+const MAX_PE_SCAN_BYTES: u64 = 512 * 1024 * 1024;
+type PeScanCacheMap = HashMap<(PathBuf, u64, u64), (String, Vec<String>)>;
+static PE_SCAN_CACHE: OnceLock<Mutex<PeScanCacheMap>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeRequirement {
@@ -147,16 +153,27 @@ pub fn is_verb_installed_in_prefix(prefix_path: &Path, verb: &str) -> bool {
     }
 
     match lower_verb.as_str() {
-        "vcrun2022" => has_non_builtin_in_sysdirs(prefix_path, "vcruntime140_1.dll"),
+        "vcrun2022" => {
+            has_non_builtin_in_sysdirs(prefix_path, "vcruntime140_1.dll")
+                || (has_non_builtin_in_sysdirs(prefix_path, "vcruntime140.dll")
+                    && has_non_builtin_in_sysdirs(prefix_path, "msvcp140.dll"))
+        }
         "vcrun2013" => has_non_builtin_in_sysdirs(prefix_path, "msvcr120.dll"),
         "vcrun2012" => has_non_builtin_in_sysdirs(prefix_path, "msvcr110.dll"),
         "vcrun2010" => has_non_builtin_in_sysdirs(prefix_path, "msvcr100.dll"),
         "d3dcompiler_47" => has_non_builtin_in_sysdirs(prefix_path, "d3dcompiler_47.dll"),
         "d3dcompiler_43" => has_non_builtin_in_sysdirs(prefix_path, "d3dcompiler_43.dll"),
         "d3dx9" => has_non_builtin_in_sysdirs(prefix_path, "d3dx9_43.dll"),
-        "dotnet48" => prefix_path
-            .join("drive_c/windows/Microsoft.NET/Framework/v4.0.30319/mscorlib.dll")
-            .is_file(),
+        "dotnet48" => {
+            prefix_path
+                .join("drive_c/windows/Microsoft.NET/Framework/v4.0.30319/mscorlib.dll")
+                .is_file()
+                || prefix_path
+                    .join("drive_c/windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll")
+                    .is_file()
+        }
+        "mf" => has_non_builtin_in_sysdirs(prefix_path, "mfplat.dll"),
+        "xact" => has_non_builtin_in_sysdirs(prefix_path, "xactengine3_7.dll"),
         "physx" => {
             prefix_path
                 .join("drive_c/Program Files (x86)/NVIDIA Corporation/PhysX")
@@ -170,9 +187,10 @@ pub fn is_verb_installed_in_prefix(prefix_path: &Path, verb: &str) -> bool {
 }
 
 /// Parses the PE header / Import Address Table of `exe_path` natively via `goblin`
-/// and checks whether each required runtime is already installed in `prefix_path`.
+/// (with an mtime/size-keyed process cache and 512 MiB safety cap) and checks whether
+/// each required runtime is already installed in `prefix_path`.
 pub fn scan_pe_runtimes(exe_path: &Path, prefix_path: &Path) -> PeRuntimeScan {
-    let Ok(bytes) = fs::read(exe_path) else {
+    let Ok(meta) = fs::metadata(exe_path) else {
         return PeRuntimeScan {
             arch: "unknown".to_string(),
             imported_dlls: Vec::new(),
@@ -180,16 +198,61 @@ pub fn scan_pe_runtimes(exe_path: &Path, prefix_path: &Path) -> PeRuntimeScan {
         };
     };
 
-    let Ok(pe) = PE::parse(&bytes) else {
+    let file_len = meta.len();
+    if file_len == 0 || file_len > MAX_PE_SCAN_BYTES {
         return PeRuntimeScan {
             arch: "unknown".to_string(),
             imported_dlls: Vec::new(),
             requirements: Vec::new(),
         };
+    }
+
+    let modified_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cache_key = (exe_path.to_path_buf(), file_len, modified_secs);
+    let cache = PE_SCAN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let cached = cache
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&cache_key).cloned());
+
+    let (arch, imported_dlls) = if let Some((cached_arch, cached_dlls)) = cached {
+        (cached_arch, cached_dlls)
+    } else {
+        let Ok(bytes) = fs::read(exe_path) else {
+            return PeRuntimeScan {
+                arch: "unknown".to_string(),
+                imported_dlls: Vec::new(),
+                requirements: Vec::new(),
+            };
+        };
+
+        let Ok(pe) = PE::parse(&bytes) else {
+            return PeRuntimeScan {
+                arch: "unknown".to_string(),
+                imported_dlls: Vec::new(),
+                requirements: Vec::new(),
+            };
+        };
+
+        let arch = if pe.is_64 { "x64" } else { "x86" }.to_string();
+        let imported_dlls: Vec<String> = pe.libraries.iter().map(|s| s.to_string()).collect();
+
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() > 64 {
+                guard.clear();
+            }
+            guard.insert(cache_key, (arch.clone(), imported_dlls.clone()));
+        }
+
+        (arch, imported_dlls)
     };
 
-    let arch = if pe.is_64 { "x64" } else { "x86" }.to_string();
-    let imported_dlls: Vec<String> = pe.libraries.iter().map(|s| s.to_string()).collect();
     let mut requirements = map_dlls_to_requirements(&imported_dlls);
     for req in &mut requirements {
         req.installed = is_verb_installed_in_prefix(prefix_path, &req.verb);

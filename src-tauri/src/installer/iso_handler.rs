@@ -290,6 +290,20 @@ pub fn find_iso_installer(iso_root: &Path) -> Result<PathBuf, String> {
         })
 }
 
+fn decode_autorun_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 4 {
+        let u16s: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
 fn check_autorun_inf(iso_root: &Path) -> Option<PathBuf> {
     let entries = fs::read_dir(iso_root).ok()?;
     let autorun_path = entries
@@ -302,7 +316,8 @@ fn check_autorun_inf(iso_root: &Path) -> Option<PathBuf> {
                     .is_some_and(|n| n.eq_ignore_ascii_case("autorun.inf"))
         })?;
 
-    let content = fs::read_to_string(&autorun_path).ok()?;
+    let bytes = fs::read(&autorun_path).ok()?;
+    let content = decode_autorun_bytes(&bytes);
     let rel_exe = parse_autorun_open(&content)?;
     resolve_case_insensitive_rel(iso_root, &rel_exe)
 }
@@ -413,5 +428,19 @@ mod tests {
 
         let from_autorun = find_iso_installer(root).expect("autorun target");
         assert_eq!(from_autorun.file_name().unwrap(), "InstallerMain.exe");
+    }
+
+    #[test]
+    fn test_decode_autorun_bytes_utf16le() {
+        let text = "[autorun]\r\nopen=Setup\\Install.exe\r\n";
+        let mut bytes = vec![0xFFu8, 0xFEu8];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let decoded = decode_autorun_bytes(&bytes);
+        assert_eq!(
+            parse_autorun_open(&decoded).as_deref(),
+            Some("Setup/Install.exe")
+        );
     }
 }

@@ -2,7 +2,9 @@ pub mod desktop_entry;
 
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
+use chrono::Utc;
 use reqwest::Client;
 use serde::Deserialize;
 
@@ -46,6 +48,8 @@ pub async fn fetch_steamgriddb_cover(
 
     let client = Client::builder()
         .user_agent("ExeForge/0.1.0")
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -114,10 +118,34 @@ pub async fn fetch_steamgriddb_cover(
         .map_err(|e| format!("Gagal membaca bytes gambar cover: {}", e))?;
 
     fs::create_dir_all(covers_dir).map_err(|e| e.to_string())?;
-    let dest = covers_dir.join(format!("{}.{}", game_id, ext));
+    remove_old_covers(covers_dir, game_id);
+    let dest = covers_dir.join(format!(
+        "{}-{}.{}",
+        game_id,
+        Utc::now().timestamp_millis(),
+        ext
+    ));
     fs::write(&dest, &bytes).map_err(|e| format!("Gagal menyimpan cover art: {}", e))?;
 
     Ok(Some(dest.to_string_lossy().to_string()))
+}
+
+/// Removes previous cached cover files for `game_id` inside `covers_dir` (cache-busting safety).
+pub fn remove_old_covers(covers_dir: &Path, game_id: &str) {
+    let prefix_hyphen = format!("{}-", game_id);
+    let prefix_dot = format!("{}.", game_id);
+    if let Ok(entries) = fs::read_dir(covers_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name.starts_with(&prefix_hyphen) || name.starts_with(&prefix_dot) {
+                        let _ = fs::remove_file(p);
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn fetch_grids_list(client: &Client, api_key: &str, url: &str) -> Result<Vec<SgdbGrid>, String> {

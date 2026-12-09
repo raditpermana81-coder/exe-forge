@@ -61,6 +61,17 @@ export const RunnerManager: React.FC<RunnerManagerProps> = ({
     }
   }, [isOpen, tab]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !bootstrapping && installingTag === null) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isOpen, bootstrapping, installingTag, onClose]);
+
   if (!isOpen) return null;
 
   const handleBootstrap = async () => {

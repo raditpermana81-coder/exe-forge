@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -553,12 +553,20 @@ pub fn build_launch_command(
         env.insert("DXVK_NVAPI_LOG_LEVEL".to_string(), "none".to_string());
     }
 
-    // 4. Portable/installed game directory for Proton gamedrive
-    let working_dir_path = Path::new(&game.working_dir);
-    if working_dir_path.is_dir() {
+    // 4. Portable/installed game directory for Proton gamedrive (fallback to exe parent)
+    let raw_working_dir = Path::new(&game.working_dir);
+    let effective_working_dir: PathBuf = if raw_working_dir.is_dir() {
+        raw_working_dir.to_path_buf()
+    } else if let Some(exe_parent) = Path::new(&game.exe_path).parent().filter(|p| p.is_dir()) {
+        exe_parent.to_path_buf()
+    } else {
+        raw_working_dir.to_path_buf()
+    };
+    let effective_working_dir_str = effective_working_dir.to_string_lossy().to_string();
+    if effective_working_dir.is_dir() {
         env.insert(
             "STEAM_COMPAT_INSTALL_PATH".to_string(),
-            game.working_dir.clone(),
+            effective_working_dir_str.clone(),
         );
     }
 
@@ -683,9 +691,9 @@ pub fn build_launch_command(
     }
 
     // 8. Auto-detect local mod/proxy DLLs (respecting per-game toggles) using exact stem matching
-    if working_dir_path.is_dir() {
+    if effective_working_dir.is_dir() {
         let dll_cfg = DllOverridesConfig::from_json(&game.dll_overrides_json);
-        let detected = scan_directory_dlls(working_dir_path, &dll_cfg);
+        let detected = scan_directory_dlls(&effective_working_dir, &dll_cfg);
         let auto_dlls = active_override_stems(&detected);
         if !auto_dlls.is_empty() {
             let existing = env.get("WINEDLLOVERRIDES").cloned().unwrap_or_default();
@@ -714,7 +722,7 @@ pub fn build_launch_command(
         program,
         args: chain,
         env,
-        working_dir: game.working_dir.clone(),
+        working_dir: effective_working_dir_str,
     }
 }
 
@@ -992,7 +1000,7 @@ pub fn preview_game_launch(
     }
     if !scan_report.missing_verbs.is_empty() && scan_report.installer_tool.is_none() {
         warnings.push(format!(
-            "Runtime Windows belum terpasang ({}) dan winetricks/protontricks tidak ditemukan di sistem.",
+            "Runtime Windows belum terpasang ({}) dan umu-run / winetricks tidak ditemukan di sistem.",
             scan_report.missing_verbs.join(", ")
         ));
     }
@@ -1136,6 +1144,27 @@ fn emit_prelaunch(
                 is_warning,
             },
         );
+    }
+}
+
+/// Drains a child process stdout/stderr pipe line-by-line using lossy UTF-8 decoding
+/// so non-UTF8 Windows/Wine output never aborts reading or deadlocks the child process.
+pub fn drain_pipe_lossy<R: std::io::Read, F: FnMut(String)>(pipe: R, mut on_line: F) {
+    let mut reader = BufReader::new(pipe);
+    let mut buf = Vec::with_capacity(512);
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                let line = String::from_utf8_lossy(&buf).into_owned();
+                on_line(line);
+            }
+            Err(_) => break,
+        }
     }
 }
 
@@ -1291,6 +1320,7 @@ pub fn launch_game_async(
     let plan = build_launch_command(&game, &runner, &umu_bin, &caps);
 
     db.touch_last_played(game_id, Utc::now().timestamp())?;
+    let _ = fs::create_dir_all(Path::new(&game.prefix_path).join("drive_c"));
     ensure_shader_cache_dirs(&game.prefix_path, &caps);
 
     let log_path = paths.logs_dir.join(format!("{}.log", game.id));
@@ -1426,7 +1456,7 @@ pub fn launch_game_async(
         let _out_t = std::thread::spawn(move || {
             if let Some(pipe) = stdout {
                 let mut count = 0usize;
-                for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                drain_pipe_lossy(pipe, |line| {
                     if let Ok(mut guard) = log_out.lock() {
                         if let Some(ref mut w) = *guard {
                             let _ = writeln!(w, "[OUT] {}", line);
@@ -1436,7 +1466,7 @@ pub fn launch_game_async(
                             }
                         }
                     }
-                }
+                });
                 if let Ok(mut guard) = log_out.lock() {
                     if let Some(ref mut w) = *guard {
                         let _ = w.flush();
@@ -1451,7 +1481,7 @@ pub fn launch_game_async(
         let _err_t = std::thread::spawn(move || {
             if let Some(pipe) = stderr {
                 let mut count = 0usize;
-                for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                drain_pipe_lossy(pipe, |line| {
                     if let Ok(mut guard) = log_err.lock() {
                         if let Some(ref mut w) = *guard {
                             let _ = writeln!(w, "[ERR] {}", line);
@@ -1461,7 +1491,7 @@ pub fn launch_game_async(
                             }
                         }
                     }
-                }
+                });
                 if let Ok(mut guard) = log_err.lock() {
                     if let Some(ref mut w) = *guard {
                         let _ = w.flush();
@@ -1547,6 +1577,7 @@ pub fn launch_game_headless(game_id: &str) -> Result<i32, String> {
     let caps = detect_system_capabilities();
     let plan = build_launch_command(&game, &runner, &umu_bin, &caps);
     db.touch_last_played(game_id, Utc::now().timestamp())?;
+    let _ = fs::create_dir_all(Path::new(&game.prefix_path).join("drive_c"));
     ensure_shader_cache_dirs(&game.prefix_path, &caps);
 
     let log_path = paths.logs_dir.join(format!("{}.log", game.id));
@@ -1599,7 +1630,7 @@ pub fn launch_game_headless(game_id: &str) -> Result<i32, String> {
     let _out_t = std::thread::spawn(move || {
         if let Some(pipe) = stdout {
             let mut count = 0usize;
-            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+            drain_pipe_lossy(pipe, |line| {
                 println!("{}", line);
                 if let Ok(mut guard) = log_out.lock() {
                     if let Some(ref mut w) = *guard {
@@ -1610,7 +1641,7 @@ pub fn launch_game_headless(game_id: &str) -> Result<i32, String> {
                         }
                     }
                 }
-            }
+            });
             if let Ok(mut guard) = log_out.lock() {
                 if let Some(ref mut w) = *guard {
                     let _ = w.flush();
@@ -1625,7 +1656,7 @@ pub fn launch_game_headless(game_id: &str) -> Result<i32, String> {
     let _err_t = std::thread::spawn(move || {
         if let Some(pipe) = stderr {
             let mut count = 0usize;
-            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+            drain_pipe_lossy(pipe, |line| {
                 eprintln!("{}", line);
                 if let Ok(mut guard) = log_err.lock() {
                     if let Some(ref mut w) = *guard {
@@ -1636,7 +1667,7 @@ pub fn launch_game_headless(game_id: &str) -> Result<i32, String> {
                         }
                     }
                 }
-            }
+            });
             if let Ok(mut guard) = log_err.lock() {
                 if let Some(ref mut w) = *guard {
                     let _ = w.flush();

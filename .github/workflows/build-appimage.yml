@@ -58,7 +58,10 @@ jobs:
       - name: Run Rust unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
-      - name: Build Tauri AppImage (Release Tag)
+      - name: Run Rust Clippy linter
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      - name: Build Tauri AppImage & DEB (Release Tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: tauri-apps/tauri-action@v0
         env:
@@ -70,15 +73,17 @@ jobs:
           releaseDraft: true
           prerelease: false
 
-      - name: Build Tauri AppImage (CI Artifact)
+      - name: Build Tauri AppImage & DEB (CI Artifact)
         if: "!startsWith(github.ref, 'refs/tags/v')"
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Upload AppImage artifact
+      - name: Upload Linux bundle artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ExeForge-Linux-AppImage
-          path: src-tauri/target/release/bundle/appimage/*.AppImage
+          name: ExeForge-Linux-Bundles
+          path: |
+            src-tauri/target/release/bundle/appimage/*.AppImage
+            src-tauri/target/release/bundle/deb/*.deb
           if-no-files-found: error

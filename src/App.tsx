@@ -162,6 +162,7 @@ export function App() {
 
   const handleExeDropped = useCallback(
     (filePath: string) => {
+      if (installOpen) return;
       const defaultProton =
         runners.find((r) => r.kind === "ge-proton" && r.is_default)?.id ??
         runners.find((r) => r.kind === "ge-proton")?.id ??
@@ -174,7 +175,7 @@ export function App() {
       }
       void startInstallFlow(filePath, modeForDrop, "", defaultProton);
     },
-    [dropMode, runners, startInstallFlow]
+    [dropMode, installOpen, runners, startInstallFlow]
   );
 
   const handleGameStatus = useCallback(
@@ -618,6 +619,19 @@ export function App() {
         logs={installLogs}
         defaultDesktopShortcut={settings.auto_desktop_shortcut}
         onFinalize={handleFinalizeInstall}
+        onRetryAsPortable={() => {
+          const defaultProton =
+            runners.find((r) => r.kind === "ge-proton" && r.is_default)?.id ??
+            runners.find((r) => r.kind === "ge-proton")?.id ??
+            null;
+          clearInstallLogs();
+          void startInstallFlow(
+            installSourcePath,
+            "portable",
+            "",
+            defaultProton
+          );
+        }}
         onClose={() => {
           if (inspection && installPhase !== "finalizing") {
             void api.cancelInstallCleanup(inspection.game_id).catch(() => {});

@@ -33,6 +33,7 @@ interface InstallModalProps {
     dllOverridesJson: string;
     createDesktopShortcut: boolean;
   }) => void;
+  onRetryAsPortable?: () => void;
   onClose: () => void;
 }
 
@@ -93,6 +94,7 @@ export const InstallModal: React.FC<InstallModalProps> = ({
   logs,
   defaultDesktopShortcut,
   onFinalize,
+  onRetryAsPortable,
   onClose,
 }) => {
   const [gameName, setGameName] = useState("");
@@ -121,6 +123,15 @@ export const InstallModal: React.FC<InstallModalProps> = ({
       logEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
   }, [logs, showLogs]);
+
+  useEffect(() => {
+    if (!isOpen || phase === "running" || phase === "finalizing") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isOpen, phase, onClose]);
 
   if (!isOpen) return null;
 
@@ -565,7 +576,18 @@ export const InstallModal: React.FC<InstallModalProps> = ({
         )}
 
         {phase === "error" && (
-          <div className="px-5 py-3.5 border-t border-zinc-800 bg-[#121215] flex justify-end">
+          <div className="px-5 py-3.5 border-t border-zinc-800 bg-[#121215] flex items-center justify-end gap-2">
+            {mode === "installer" &&
+              sourcePath.toLowerCase().endsWith(".exe") &&
+              onRetryAsPortable && (
+                <button
+                  type="button"
+                  onClick={onRetryAsPortable}
+                  className="px-4 py-1.5 rounded-lg bg-zinc-100 hover:bg-white text-xs font-semibold text-zinc-950 transition"
+                >
+                  Tambahkan Sebagai Game Portable
+                </button>
+              )}
             <button
               type="button"
               onClick={onClose}

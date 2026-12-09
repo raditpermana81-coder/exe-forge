@@ -138,6 +138,17 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
     };
   }, [gameId, form]);
 
+  useEffect(() => {
+    if (!gameId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !saving && busyAction === null) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [gameId, saving, busyAction, onClose]);
+
   if (!game || !form) return null;
 
   const isDirty = JSON.stringify(form) !== JSON.stringify(gameToForm(game));
@@ -685,7 +696,7 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
                 <div className="text-[11px] text-zinc-400">
                   Cek PE IAT (.exe) dan pasang runtime hilang via{" "}
                   {launchPreview?.scan_report.installer_tool ??
-                    "winetricks / protontricks"}{" "}
+                    "umu-run / winetricks"}{" "}
                   sebelum game jalan
                 </div>
               </div>

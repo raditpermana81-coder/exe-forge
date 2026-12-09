@@ -39,10 +39,10 @@ export function useTauriEvents(options: UseTauriEventsOptions) {
         onDownloadProgress: (ev) => {
           if (!active) return;
           setDownloadProgress(ev);
-          if (ev.stage === "completed") {
+          if (ev.stage === "completed" || ev.stage === "error") {
             setTimeout(() => {
               if (active) setDownloadProgress(null);
-            }, 2200);
+            }, ev.stage === "error" ? 3500 : 2200);
           }
         },
         onInstallLog: (ev) => {
@@ -63,10 +63,16 @@ export function useTauriEvents(options: UseTauriEventsOptions) {
           (ev) => {
             if (!active) return;
             setDownloadProgress(ev.payload);
-            if (ev.payload.stage === "completed") {
-              setTimeout(() => {
-                if (active) setDownloadProgress(null);
-              }, 2500);
+            if (
+              ev.payload.stage === "completed" ||
+              ev.payload.stage === "error"
+            ) {
+              setTimeout(
+                () => {
+                  if (active) setDownloadProgress(null);
+                },
+                ev.payload.stage === "error" ? 3500 : 2500
+              );
             }
           }
         );

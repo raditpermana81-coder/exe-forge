@@ -1,6 +1,8 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
@@ -69,6 +71,7 @@ struct GitHubAsset {
 fn github_client() -> Result<Client, String> {
     Client::builder()
         .user_agent("ExeForge/0.1.0 (Linux Tauri App)")
+        .connect_timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("Gagal membuat HTTP client: {}", e))
 }
@@ -85,6 +88,7 @@ pub async fn fetch_available_releases(kind: &str) -> Result<Vec<RemoteRelease>, 
     let resp = client
         .get(url)
         .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(20))
         .send()
         .await
         .map_err(|e| format!("Gagal menghubungi GitHub API: {}", e))?;
@@ -203,16 +207,24 @@ pub fn discover_local_runners(db: &Database, paths: &AppPaths) -> Result<(), Str
     }
 
     let mut existing = db.list_runners()?;
+    let mut seen_canonical: HashSet<PathBuf> = existing
+        .iter()
+        .map(|r| {
+            let p = PathBuf::from(&r.install_path);
+            fs::canonicalize(&p).unwrap_or(p)
+        })
+        .collect();
 
     // Scan ExeForge runners directory for GE-Proton* and umu-run
     if paths.runners_dir.exists() {
         if let Ok(entries) = fs::read_dir(&paths.runners_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_dir() {
+                if path.is_dir() && path.join("proton").exists() {
+                    let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                     let name = entry.file_name().to_string_lossy().to_string();
-                    if path.join("proton").exists()
-                        && !existing.iter().any(|r| r.id == name)
+                    if !existing.iter().any(|r| r.id == name)
+                        && seen_canonical.insert(canonical)
                     {
                         let has_default_proton = db.get_default_runner("ge-proton")?.is_some();
                         let runner = Runner {
@@ -248,14 +260,20 @@ pub fn discover_local_runners(db: &Database, paths: &AppPaths) -> Result<(), Str
         }
     }
 
-    // Also inspect user & system Steam compatibilitytools.d (e.g. GE-Proton, proton-cachyos)
-    let mut compat_dirs = Vec::new();
+    // Also inspect user, Flatpak & system Steam compatibilitytools.d and Steam Proton installs
+    let mut compat_dirs: Vec<(PathBuf, bool)> = Vec::new();
     if let Some(home) = dirs::home_dir() {
-        compat_dirs.push(home.join(".local/share/Steam/compatibilitytools.d"));
+        compat_dirs.push((home.join(".local/share/Steam/compatibilitytools.d"), false));
+        compat_dirs.push((home.join(".steam/root/compatibilitytools.d"), false));
+        compat_dirs.push((
+            home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d"),
+            false,
+        ));
+        compat_dirs.push((home.join(".local/share/Steam/steamapps/common"), true));
     }
-    compat_dirs.push(PathBuf::from("/usr/share/steam/compatibilitytools.d"));
+    compat_dirs.push((PathBuf::from("/usr/share/steam/compatibilitytools.d"), false));
 
-    for steam_compat in compat_dirs {
+    for (steam_compat, proton_prefix_only) in compat_dirs {
         if !steam_compat.exists() {
             continue;
         }
@@ -264,10 +282,15 @@ pub fn discover_local_runners(db: &Database, paths: &AppPaths) -> Result<(), Str
                 let path = entry.path();
                 if path.is_dir() && path.join("proton").exists() {
                     let name = entry.file_name().to_string_lossy().to_string();
+                    if proton_prefix_only && !name.starts_with("Proton") {
+                        continue;
+                    }
+                    let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
                     let install_path = path.to_string_lossy().to_string();
                     if existing
                         .iter()
                         .any(|r| r.id == name || r.install_path == install_path)
+                        || !seen_canonical.insert(canonical)
                     {
                         continue;
                     }
@@ -365,30 +388,72 @@ pub async fn download_and_install_release(
         },
     );
 
-    let resp = client
-        .get(&release.download_url)
-        .send()
-        .await
-        .map_err(|e| format!("Gagal memulai unduhan: {}", e))?;
+    let archive_path = paths.runners_dir.join(format!("{}.tmp", release.asset_name));
+    let emit_error = |err_msg: String, downloaded: u64, total: Option<u64>| -> String {
+        let _ = fs::remove_file(&archive_path);
+        emit_progress(
+            app,
+            DownloadProgressEvent {
+                runner_name: release.tag_name.clone(),
+                kind: release.kind.clone(),
+                downloaded,
+                total,
+                percent: 0.0,
+                stage: "error".to_string(),
+                message: err_msg.clone(),
+            },
+        );
+        err_msg
+    };
+
+    let resp = match client.get(&release.download_url).send().await {
+        Ok(r) => r,
+        Err(e) => return Err(emit_error(format!("Gagal memulai unduhan: {}", e), 0, Some(release.size_bytes))),
+    };
 
     if !resp.status().is_success() {
-        return Err(format!("Gagal mengunduh aset (HTTP {})", resp.status()));
+        return Err(emit_error(
+            format!("Gagal mengunduh aset (HTTP {})", resp.status()),
+            0,
+            Some(release.size_bytes),
+        ));
     }
 
     let total = resp.content_length().or(Some(release.size_bytes));
-    let archive_path = paths.runners_dir.join(format!("{}.tmp", release.asset_name));
-    let mut out_file =
-        File::create(&archive_path).map_err(|e| format!("Gagal membuat file sementara: {}", e))?;
+    let mut out_file = match File::create(&archive_path) {
+        Ok(f) => f,
+        Err(e) => {
+            return Err(emit_error(
+                format!("Gagal membuat file sementara: {}", e),
+                0,
+                total,
+            ))
+        }
+    };
 
     let mut stream = resp.bytes_stream();
     let mut downloaded: u64 = 0;
     let mut last_percent_bucket: u64 = 0;
 
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| format!("Error saat mengunduh: {}", e))?;
-        out_file
-            .write_all(&chunk)
-            .map_err(|e| format!("Gagal menulis file sementara: {}", e))?;
+        let chunk = match chunk_res {
+            Ok(c) => c,
+            Err(e) => {
+                return Err(emit_error(
+                    format!("Error saat mengunduh: {}", e),
+                    downloaded,
+                    total,
+                ))
+            }
+        };
+        if let Err(e) = out_file.write_all(&chunk) {
+            drop(out_file);
+            return Err(emit_error(
+                format!("Gagal menulis file sementara: {}", e),
+                downloaded,
+                total,
+            ));
+        }
         downloaded += chunk.len() as u64;
 
         let pct = total
@@ -434,7 +499,7 @@ pub async fn download_and_install_release(
     let tag_clone = release.tag_name.clone();
     let runners_dir = paths.runners_dir.clone();
 
-    let installed_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+    let installed_path = match tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
         let extract_target = if kind_clone == "umu" {
             runners_dir.join("umu-launcher")
         } else {
@@ -475,7 +540,11 @@ pub async fn download_and_install_release(
         }
     })
     .await
-    .map_err(|e| format!("Task ekstraksi gagal: {}", e))??;
+    {
+        Ok(Ok(path)) => path,
+        Ok(Err(err)) => return Err(emit_error(err, downloaded, total)),
+        Err(e) => return Err(emit_error(format!("Task ekstraksi gagal: {}", e), downloaded, total)),
+    };
 
     let is_first_of_kind = db.get_default_runner(&release.kind)?.is_none();
     let runner_id = if release.kind == "umu" {

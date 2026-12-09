@@ -182,7 +182,7 @@ export const DropZone: React.FC<DropZoneProps> = ({
         onDragOver={(e) => e.preventDefault()}
         onDrop={(e) => {
           e.preventDefault();
-          if (disabled) return;
+          if (disabled || isTauriRuntime()) return;
           const file = e.dataTransfer.files?.[0];
           if (file) {
             const effectiveMode = file.name.toLowerCase().endsWith(".iso")
