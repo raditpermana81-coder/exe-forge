@@ -23,6 +23,7 @@ import {
   type Game,
   type GameStatusEvent,
   type InstallerInspection,
+  type PreLaunchStatusEvent,
   type Runner,
   type RunnerBootstrapStatus,
   type SystemCapabilities,
@@ -193,10 +194,24 @@ export function App() {
     [notify]
   );
 
+  const handlePreLaunchStatus = useCallback(
+    (ev: PreLaunchStatusEvent) => {
+      if (
+        ev.stage === "installing-deps" ||
+        ev.stage === "deps-ready" ||
+        ev.is_warning
+      ) {
+        notify(ev.message, ev.is_warning);
+      }
+    },
+    [notify]
+  );
+
   const { downloadProgress, installLogs, clearInstallLogs, isDraggingFile } =
     useTauriEvents({
       onExeDropped: handleExeDropped,
       onGameStatus: handleGameStatus,
+      onPreLaunchStatus: handlePreLaunchStatus,
     });
 
   const handleStartFromDropZone = (
@@ -213,6 +228,7 @@ export function App() {
     name: string;
     exePath: string;
     verbs: string[];
+    dllOverridesJson: string;
     createDesktopShortcut: boolean;
   }) => {
     if (!inspection) return;
@@ -226,6 +242,7 @@ export function App() {
         runner_id: inspection.runner_id,
         install_type: installMode,
         winetricks_verbs: params.verbs,
+        dll_overrides_json: params.dllOverridesJson,
         icon_path: inspection.icon_path,
         create_desktop_shortcut: params.createDesktopShortcut,
       });

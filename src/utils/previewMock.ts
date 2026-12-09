@@ -7,6 +7,7 @@ import type {
   InstallerInspection,
   InstallLogEvent,
   LaunchPlanPreview,
+  PreLaunchScanReport,
   RemoteRelease,
   Runner,
   RunnerBootstrapStatus,
@@ -82,6 +83,8 @@ let mockGames: Game[] = [
     cpu_limit: 0,
     low_vram_mode: false,
     custom_env_json: "{}",
+    dll_overrides_json: "{}",
+    auto_install_deps: true,
     desktop_entry_path:
       "/home/user/.local/share/applications/exeforge-demo-hollow-knight.desktop",
     created_at: nowSec - 86400,
@@ -115,6 +118,8 @@ let mockGames: Game[] = [
     cpu_limit: 0,
     low_vram_mode: true,
     custom_env_json: "{}",
+    dll_overrides_json: "{}",
+    auto_install_deps: true,
     desktop_entry_path: null,
     created_at: nowSec - 172800,
     last_played_at: null,
@@ -266,6 +271,30 @@ export const previewApi = {
         "d3dcompiler_47.dll",
         "XINPUT1_4.dll",
       ],
+      detected_dlls: [
+        {
+          stem: "version",
+          file_name: "version.dll",
+          category: "proxy",
+          default_enabled: true,
+          enabled: true,
+          reason: "Mod loader / proxy DLL",
+        },
+      ],
+      runtime_requirements: [
+        {
+          verb: "vcrun2022",
+          label: "Visual C++ 2022",
+          triggered_by: ["VCRUNTIME140.dll", "MSVCP140.dll"],
+          installed: false,
+        },
+        {
+          verb: "d3dcompiler_47",
+          label: "DirectX Shader Compiler 47",
+          triggered_by: ["d3dcompiler_47.dll"],
+          installed: false,
+        },
+      ],
       icon_path: null,
       installer_exit_code: 0,
     };
@@ -297,6 +326,15 @@ export const previewApi = {
       arch: "x64",
       recommended_verbs: ["vcrun2022"],
       imported_dlls: ["KERNEL32.dll", "VCRUNTIME140.dll"],
+      detected_dlls: [],
+      runtime_requirements: [
+        {
+          verb: "vcrun2022",
+          label: "Visual C++ 2022",
+          triggered_by: ["VCRUNTIME140.dll"],
+          installed: false,
+        },
+      ],
       icon_path: null,
       installer_exit_code: 0,
     };
@@ -338,6 +376,8 @@ export const previewApi = {
       cpu_limit: 0,
       low_vram_mode: false,
       custom_env_json: "{}",
+      dll_overrides_json: req.dll_overrides_json ?? "{}",
+      auto_install_deps: true,
       desktop_entry_path: req.create_desktop_shortcut
         ? `/home/user/.local/share/applications/exeforge-${req.game_id}.desktop`
         : null,
@@ -518,8 +558,29 @@ export const previewApi = {
         working_dir: g?.working_dir ?? "/games",
       },
       detected_proxy_dlls: [],
+      scan_report: {
+        exe_path: g?.exe_path ?? "/games/game.exe",
+        arch: "x64",
+        detected_dlls: [],
+        effective_winedlloverrides: null,
+        required_runtimes: [],
+        missing_verbs: [],
+        installer_tool: "winetricks",
+      },
       shader_cache_bytes: 6_350_000,
       warnings: [],
+    };
+  },
+  scanGameDependencies: async (gameId: string): Promise<PreLaunchScanReport> => {
+    const g = mockGames.find((x) => x.id === gameId);
+    return {
+      exe_path: g?.exe_path ?? "/games/game.exe",
+      arch: "x64",
+      detected_dlls: [],
+      effective_winedlloverrides: null,
+      required_runtimes: [],
+      missing_verbs: [],
+      installer_tool: "winetricks",
     };
   },
   applyRecommendedBoost: async (gameId: string): Promise<Game> => {

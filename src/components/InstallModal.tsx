@@ -10,6 +10,9 @@ import {
 } from "lucide-react";
 import {
   formatBytes,
+  isDllOverrideEnabled,
+  parseDllOverridesConfig,
+  toggleDllOverrideJson,
   type InstallerInspection,
   type InstallLogEvent,
 } from "../types/game";
@@ -27,6 +30,7 @@ interface InstallModalProps {
     name: string;
     exePath: string;
     verbs: string[];
+    dllOverridesJson: string;
     createDesktopShortcut: boolean;
   }) => void;
   onClose: () => void;
@@ -94,6 +98,7 @@ export const InstallModal: React.FC<InstallModalProps> = ({
   const [gameName, setGameName] = useState("");
   const [selectedExe, setSelectedExe] = useState("");
   const [selectedVerbs, setSelectedVerbs] = useState<string[]>([]);
+  const [dllOverridesJson, setDllOverridesJson] = useState("{}");
   const [customVerb, setCustomVerb] = useState("");
   const [createShortcut, setCreateShortcut] = useState(defaultDesktopShortcut);
   const [showOtherCandidates, setShowOtherCandidates] = useState(false);
@@ -105,6 +110,7 @@ export const InstallModal: React.FC<InstallModalProps> = ({
       setGameName(inspection.suggested_name);
       setSelectedExe(inspection.candidates[0]?.path ?? "");
       setSelectedVerbs(inspection.recommended_verbs);
+      setDllOverridesJson("{}");
       setCreateShortcut(defaultDesktopShortcut);
       setShowOtherCandidates(false);
     }
@@ -409,6 +415,16 @@ export const InstallModal: React.FC<InstallModalProps> = ({
                               {friendly.hint}
                             </div>
                           )}
+                          {(() => {
+                            const reqInfo = inspection.runtime_requirements?.find(
+                              (r) => r.verb === verb
+                            );
+                            return reqInfo && reqInfo.triggered_by.length > 0 ? (
+                              <div className="text-[10px] text-zinc-500 mt-0.5 truncate">
+                                IAT: {reqInfo.triggered_by.join(", ")}
+                              </div>
+                            ) : null;
+                          })()}
                         </button>
                       );
                     })}
@@ -432,6 +448,44 @@ export const InstallModal: React.FC<InstallModalProps> = ({
                   </button>
                 </div>
               </div>
+
+              {(inspection.detected_dlls?.length ?? 0) > 0 && (
+                <div className="rounded-lg border border-zinc-800 bg-[#121215] p-3.5 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-zinc-200">
+                      Scanner DLL Mod / Proxy Lokal (WINEDLLOVERRIDES)
+                    </span>
+                    <span className="text-[11px] text-zinc-500">
+                      {inspection.arch}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {inspection.detected_dlls!.map((dll) => {
+                      const cfg = parseDllOverridesConfig(dllOverridesJson);
+                      const active = isDllOverrideEnabled(cfg, dll);
+                      return (
+                        <button
+                          key={dll.stem}
+                          type="button"
+                          onClick={() =>
+                            setDllOverridesJson((prev) =>
+                              toggleDllOverrideJson(prev, dll)
+                            )
+                          }
+                          title={`${dll.file_name} (${dll.reason})`}
+                          className={`px-2.5 py-1 rounded-md border text-[11px] font-mono transition ${
+                            active
+                              ? "bg-emerald-950/40 border-emerald-700/70 text-emerald-200"
+                              : "bg-[#111113] border-zinc-800 text-zinc-400 hover:border-zinc-700"
+                          }`}
+                        >
+                          {dll.stem}=n,b {active ? "✓" : "○"}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               <label className="flex items-center gap-2.5 text-xs text-zinc-200 cursor-pointer">
                 <input
@@ -499,6 +553,7 @@ export const InstallModal: React.FC<InstallModalProps> = ({
                   name: gameName.trim(),
                   exePath: selectedExe,
                   verbs: selectedVerbs,
+                  dllOverridesJson,
                   createDesktopShortcut: createShortcut,
                 })
               }

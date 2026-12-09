@@ -21,6 +21,9 @@ import {
 import {
   api,
   formatBytes,
+  isDllOverrideEnabled,
+  parseDllOverridesConfig,
+  toggleDllOverrideJson,
   type Game,
   type GameSettingsUpdate,
   type LaunchPlanPreview,
@@ -66,6 +69,8 @@ function gameToForm(g: Game): GameSettingsUpdate {
     cpu_limit: g.cpu_limit ?? 0,
     low_vram_mode: Boolean(g.low_vram_mode),
     custom_env_json: g.custom_env_json || "{}",
+    dll_overrides_json: g.dll_overrides_json || "{}",
+    auto_install_deps: g.auto_install_deps ?? true,
   };
 }
 
@@ -92,6 +97,7 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
     null
   );
   const [showLaunchPlan, setShowLaunchPlan] = useState(false);
+  const [showLocalNonProxyDlls, setShowLocalNonProxyDlls] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   const gameId = game?.id ?? null;
@@ -325,6 +331,10 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
     setBusyAction(`wt:${verbs.join(",")}`);
     try {
       await api.runGameWinetricks(game.id, verbs);
+      const preview = await api
+        .previewLaunchPlan(game.id, form)
+        .catch(() => null);
+      if (preview) setLaunchPreview(preview);
       onNotify(`Komponen (${verbs.join(", ")}) selesai dipasang.`);
     } catch (err) {
       onNotify(String(err), true);
@@ -653,6 +663,210 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
                 {game.desktop_entry_path ? "Hapus" : "Tambahkan"}
               </button>
             </div>
+          </div>
+
+          <div className="rounded-lg border border-zinc-800 bg-[#121215] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-xs font-semibold text-zinc-200">
+                Scanner DLL Mod &amp; Runtime PE
+              </h3>
+              {launchPreview?.scan_report.arch && (
+                <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] font-mono text-zinc-300 uppercase">
+                  {launchPreview.scan_report.arch}
+                </span>
+              )}
+            </div>
+
+            <label className="flex items-center justify-between gap-3 py-0.5 cursor-pointer">
+              <div>
+                <div className="text-xs font-medium text-zinc-100">
+                  Pasang Runtime Hilang Otomatis Saat Launch
+                </div>
+                <div className="text-[11px] text-zinc-400">
+                  Cek PE IAT (.exe) dan pasang runtime hilang via{" "}
+                  {launchPreview?.scan_report.installer_tool ??
+                    "winetricks / protontricks"}{" "}
+                  sebelum game jalan
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={form.auto_install_deps}
+                onChange={(e) =>
+                  setForm({ ...form, auto_install_deps: e.target.checked })
+                }
+                className="w-4 h-4 accent-emerald-400 shrink-0"
+              />
+            </label>
+
+            {launchPreview && (
+              <>
+                <div className="pt-2 border-t border-zinc-800 space-y-2">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-medium text-zinc-300">
+                      Mod / Proxy DLL Terdeteksi (WINEDLLOVERRIDES)
+                    </span>
+                    {launchPreview.scan_report.effective_winedlloverrides && (
+                      <span className="font-mono text-emerald-400 truncate max-w-[180px]">
+                        {launchPreview.scan_report.effective_winedlloverrides}
+                      </span>
+                    )}
+                  </div>
+
+                  {(() => {
+                    const dlls = launchPreview.scan_report.detected_dlls;
+                    const proxyDlls = dlls.filter((d) => d.category === "proxy");
+                    const localDlls = dlls.filter((d) => d.category !== "proxy");
+                    const cfg = parseDllOverridesConfig(
+                      form.dll_overrides_json
+                    );
+
+                    if (dlls.length === 0) {
+                      return (
+                        <p className="text-[11px] text-zinc-500">
+                          Tidak ada proxy/mod DLL terdeteksi di folder game.
+                        </p>
+                      );
+                    }
+
+                    return (
+                      <div className="space-y-2">
+                        {proxyDlls.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {proxyDlls.map((dll) => {
+                              const active = isDllOverrideEnabled(cfg, dll);
+                              return (
+                                <button
+                                  key={dll.stem}
+                                  type="button"
+                                  onClick={() =>
+                                    setForm({
+                                      ...form,
+                                      dll_overrides_json: toggleDllOverrideJson(
+                                        form.dll_overrides_json,
+                                        dll
+                                      ),
+                                    })
+                                  }
+                                  title={`${dll.file_name} — klik untuk toggle`}
+                                  className={`px-2 py-1 rounded-md border text-[11px] font-mono transition ${
+                                    active
+                                      ? "bg-emerald-950/40 border-emerald-700/70 text-emerald-200"
+                                      : "bg-[#111113] border-zinc-800 text-zinc-400 hover:border-zinc-700"
+                                  }`}
+                                >
+                                  {dll.stem}=n,b {active ? "✓" : "○"}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {localDlls.length > 0 && (
+                          <div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setShowLocalNonProxyDlls((v) => !v)
+                              }
+                              className="text-[11px] text-zinc-400 hover:text-zinc-200 underline underline-offset-2"
+                            >
+                              {showLocalNonProxyDlls
+                                ? "Sembunyikan DLL lokal lainnya"
+                                : `Lihat ${localDlls.length} DLL lokal non-sistem lainnya`}
+                            </button>
+                            {showLocalNonProxyDlls && (
+                              <div className="flex flex-wrap gap-1.5 mt-1.5">
+                                {localDlls.map((dll) => {
+                                  const active = isDllOverrideEnabled(cfg, dll);
+                                  return (
+                                    <button
+                                      key={dll.stem}
+                                      type="button"
+                                      onClick={() =>
+                                        setForm({
+                                          ...form,
+                                          dll_overrides_json:
+                                            toggleDllOverrideJson(
+                                              form.dll_overrides_json,
+                                              dll
+                                            ),
+                                        })
+                                      }
+                                      title={`${dll.file_name} — klik untuk aktifkan/matikan override`}
+                                      className={`px-2 py-1 rounded-md border text-[11px] font-mono transition ${
+                                        active
+                                          ? "bg-emerald-950/40 border-emerald-700/70 text-emerald-200"
+                                          : "bg-[#111113] border-zinc-800 text-zinc-500 hover:border-zinc-700 hover:text-zinc-300"
+                                      }`}
+                                    >
+                                      {dll.stem}=n,b {active ? "✓" : "○"}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+
+                {launchPreview.scan_report.required_runtimes.length > 0 && (
+                  <div className="pt-2 border-t border-zinc-800 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-medium text-zinc-300">
+                        Kebutuhan Runtime PE IAT
+                      </span>
+                      {launchPreview.scan_report.missing_verbs.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() =>
+                            void handleRunWinetricks(
+                              launchPreview.scan_report.missing_verbs
+                            )
+                          }
+                          className="px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-[10px] font-semibold text-amber-300 disabled:opacity-50"
+                        >
+                          Pasang Semua yang Hilang
+                        </button>
+                      )}
+                    </div>
+                    <div className="space-y-1">
+                      {launchPreview.scan_report.required_runtimes.map((req) => (
+                        <div
+                          key={req.verb}
+                          className="flex items-center justify-between gap-2 text-[11px] bg-[#111113] border border-zinc-800/80 rounded-md px-2.5 py-1.5"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-medium text-zinc-200">
+                              {req.label}
+                            </span>{" "}
+                            <span className="text-zinc-500 font-mono">
+                              ({req.verb})
+                            </span>
+                            <div className="text-[10px] text-zinc-500 truncate">
+                              {req.triggered_by.join(", ")}
+                            </div>
+                          </div>
+                          <span
+                            className={`shrink-0 text-[10px] font-medium px-1.5 py-0.5 rounded ${
+                              req.installed
+                                ? "bg-emerald-950/50 text-emerald-300 border border-emerald-800/60"
+                                : "bg-amber-950/40 text-amber-300 border border-amber-800/60"
+                            }`}
+                          >
+                            {req.installed ? "Terpasang" : "Belum"}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">

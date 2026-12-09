@@ -16,6 +16,7 @@ use crate::launcher::{
     launch_game_async, preview_game_launch, stop_game_process, LaunchPlanPreview,
     SystemCapabilities,
 };
+use crate::scanner::{self, PreLaunchScanReport};
 use crate::metadata::{self, desktop_entry};
 use crate::runner::{
     self, bootstrap_missing_runners, check_bootstrap_status, download_and_install_release,
@@ -449,4 +450,24 @@ pub fn clear_shader_cache(
         );
     }
     do_clear_shader_cache(&state.db, &state.paths, &game_id)
+}
+
+#[tauri::command]
+pub fn scan_game_dependencies(
+    state: State<'_, AppState>,
+    game_id: String,
+) -> Result<PreLaunchScanReport, String> {
+    let game = state
+        .db
+        .get_game(&game_id)?
+        .ok_or_else(|| "Game tidak ditemukan".to_string())?;
+    let umu_bin = runner::resolve_umu_binary(&state.db, &state.paths);
+    Ok(scanner::scan_for_launch(
+        Path::new(&game.exe_path),
+        Path::new(&game.working_dir),
+        Path::new(&game.prefix_path),
+        &game.dll_overrides_json,
+        &game.custom_env_json,
+        umu_bin.as_deref(),
+    ))
 }

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Cursor;
 use std::path::Path;
@@ -104,42 +104,10 @@ pub fn extract_best_icon_png(exe_path: &Path, out_png_path: &Path) -> Result<boo
 
 /// Maps imported Windows DLLs to recommended `winetricks` verbs.
 pub fn map_dlls_to_winetricks(dlls: &[String]) -> Vec<String> {
-    let mut verbs = BTreeSet::new();
-
-    for dll in dlls {
-        let lower = dll.to_lowercase();
-        if lower.contains("vcruntime140")
-            || lower.contains("msvcp140")
-            || lower.contains("concrt140")
-            || lower.starts_with("api-ms-win-crt-")
-        {
-            verbs.insert("vcrun2022".to_string());
-        } else if lower.contains("msvcr120") || lower.contains("msvcp120") {
-            verbs.insert("vcrun2013".to_string());
-        } else if lower.contains("msvcr110") || lower.contains("msvcp110") {
-            verbs.insert("vcrun2012".to_string());
-        } else if lower.contains("msvcr100") || lower.contains("msvcp100") {
-            verbs.insert("vcrun2010".to_string());
-        } else if lower.contains("d3dcompiler_47") {
-            verbs.insert("d3dcompiler_47".to_string());
-        } else if lower.contains("d3dcompiler_43")
-            || lower.contains("d3dx9_")
-            || lower.contains("xinput1_3")
-        {
-            verbs.insert("d3dx9".to_string());
-            verbs.insert("d3dcompiler_43".to_string());
-        } else if lower == "mscoree.dll" {
-            verbs.insert("dotnet48".to_string());
-        } else if lower == "mfplat.dll" || lower == "mf.dll" || lower == "mfreadwrite.dll" {
-            verbs.insert("mf".to_string());
-        } else if lower.starts_with("xactengine") {
-            verbs.insert("xact".to_string());
-        } else if lower.starts_with("physx") {
-            verbs.insert("physx".to_string());
-        }
-    }
-
-    verbs.into_iter().collect()
+    crate::scanner::pe_scanner::map_dlls_to_requirements(dlls)
+        .into_iter()
+        .map(|r| r.verb)
+        .collect()
 }
 
 struct ExtractedResources<'a> {

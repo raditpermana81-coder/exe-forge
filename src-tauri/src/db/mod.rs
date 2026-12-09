@@ -28,6 +28,10 @@ pub struct Game {
     pub cpu_limit: u32,
     pub low_vram_mode: bool,
     pub custom_env_json: String,
+    #[serde(default = "default_json_obj")]
+    pub dll_overrides_json: String,
+    #[serde(default = "default_true")]
+    pub auto_install_deps: bool,
     pub desktop_entry_path: Option<String>,
     pub created_at: i64,
     pub last_played_at: Option<i64>,
@@ -57,10 +61,22 @@ pub struct GameSettingsUpdate {
     #[serde(default)]
     pub low_vram_mode: bool,
     pub custom_env_json: String,
+    #[serde(default = "default_json_obj")]
+    pub dll_overrides_json: String,
+    #[serde(default = "default_true")]
+    pub auto_install_deps: bool,
 }
 
 fn default_boost_profile() -> String {
     "balanced".to_string()
+}
+
+fn default_json_obj() -> String {
+    "{}".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,6 +173,8 @@ impl Database {
                 cpu_limit INTEGER DEFAULT 0,
                 low_vram_mode INTEGER DEFAULT 0,
                 custom_env_json TEXT DEFAULT '{}',
+                dll_overrides_json TEXT DEFAULT '{}',
+                auto_install_deps INTEGER DEFAULT 1,
                 desktop_entry_path TEXT,
                 created_at INTEGER NOT NULL,
                 last_played_at INTEGER
@@ -187,6 +205,8 @@ impl Database {
             "ALTER TABLE games ADD COLUMN fps_limit INTEGER DEFAULT 0",
             "ALTER TABLE games ADD COLUMN cpu_limit INTEGER DEFAULT 0",
             "ALTER TABLE games ADD COLUMN low_vram_mode INTEGER DEFAULT 0",
+            "ALTER TABLE games ADD COLUMN dll_overrides_json TEXT DEFAULT '{}'",
+            "ALTER TABLE games ADD COLUMN auto_install_deps INTEGER DEFAULT 1",
         ] {
             let _ = conn.execute(alter, []);
         }
@@ -223,9 +243,13 @@ impl Database {
             custom_env_json: row
                 .get::<_, Option<String>>(21)?
                 .unwrap_or_else(|| "{}".to_string()),
-            desktop_entry_path: row.get(22)?,
-            created_at: row.get(23)?,
-            last_played_at: row.get(24)?,
+            dll_overrides_json: row
+                .get::<_, Option<String>>(22)?
+                .unwrap_or_else(|| "{}".to_string()),
+            auto_install_deps: row.get::<_, Option<i64>>(23)?.unwrap_or(1) != 0,
+            desktop_entry_path: row.get(24)?,
+            created_at: row.get(25)?,
+            last_played_at: row.get(26)?,
         })
     }
 
@@ -237,7 +261,8 @@ impl Database {
                         cover_path, icon_path, launch_args, use_gamemode, use_mangohud,
                         use_fsr, dxvk_async, use_esync, use_fsync, use_nvapi,
                         boost_profile, fps_limit, cpu_limit, low_vram_mode,
-                        custom_env_json, desktop_entry_path, created_at, last_played_at
+                        custom_env_json, dll_overrides_json, auto_install_deps,
+                        desktop_entry_path, created_at, last_played_at
                  FROM games
                  ORDER BY COALESCE(last_played_at, created_at) DESC",
             )
@@ -261,7 +286,8 @@ impl Database {
                     cover_path, icon_path, launch_args, use_gamemode, use_mangohud,
                     use_fsr, dxvk_async, use_esync, use_fsync, use_nvapi,
                     boost_profile, fps_limit, cpu_limit, low_vram_mode,
-                    custom_env_json, desktop_entry_path, created_at, last_played_at
+                    custom_env_json, dll_overrides_json, auto_install_deps,
+                    desktop_entry_path, created_at, last_played_at
              FROM games WHERE id = ?1",
             params![id],
             Self::row_to_game,
@@ -282,13 +308,15 @@ impl Database {
                 cover_path, icon_path, launch_args, use_gamemode, use_mangohud,
                 use_fsr, dxvk_async, use_esync, use_fsync, use_nvapi,
                 boost_profile, fps_limit, cpu_limit, low_vram_mode,
-                custom_env_json, desktop_entry_path, created_at, last_played_at
+                custom_env_json, dll_overrides_json, auto_install_deps,
+                desktop_entry_path, created_at, last_played_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                 ?8, ?9, ?10, ?11, ?12,
                 ?13, ?14, ?15, ?16, ?17,
                 ?18, ?19, ?20, ?21,
-                ?22, ?23, ?24, ?25
+                ?22, ?23, ?24,
+                ?25, ?26, ?27
             )",
             params![
                 game.id,
@@ -313,6 +341,8 @@ impl Database {
                 i64::from(game.cpu_limit),
                 i64::from(game.low_vram_mode),
                 game.custom_env_json,
+                game.dll_overrides_json,
+                i64::from(game.auto_install_deps),
                 game.desktop_entry_path,
                 game.created_at,
                 game.last_played_at
@@ -340,6 +370,16 @@ impl Database {
             }
             update.custom_env_json.clone()
         };
+        let normalized_dll_overrides = if update.dll_overrides_json.trim().is_empty() {
+            "{}".to_string()
+        } else {
+            let parsed: serde_json::Value = serde_json::from_str(&update.dll_overrides_json)
+                .map_err(|_| "Format konfigurasi DLL overrides tidak valid.".to_string())?;
+            if !parsed.is_object() {
+                return Err("Konfigurasi DLL overrides harus berupa objek JSON.".to_string());
+            }
+            update.dll_overrides_json.clone()
+        };
         {
             let conn = self.conn.lock().map_err(|e| e.to_string())?;
             conn.execute(
@@ -360,7 +400,9 @@ impl Database {
                     fps_limit = ?15,
                     cpu_limit = ?16,
                     low_vram_mode = ?17,
-                    custom_env_json = ?18
+                    custom_env_json = ?18,
+                    dll_overrides_json = ?19,
+                    auto_install_deps = ?20
                  WHERE id = ?1",
                 params![
                     update.id,
@@ -381,6 +423,8 @@ impl Database {
                     i64::from(update.cpu_limit),
                     i64::from(update.low_vram_mode),
                     normalized_env,
+                    normalized_dll_overrides,
+                    i64::from(update.auto_install_deps),
                 ],
             )
             .map_err(|e| format!("Gagal mengupdate pengaturan game: {}", e))?;
@@ -671,6 +715,8 @@ mod tests {
             cpu_limit: 0,
             low_vram_mode: false,
             custom_env_json: "{}".to_string(),
+            dll_overrides_json: "{}".to_string(),
+            auto_install_deps: true,
             desktop_entry_path: None,
             created_at: 1_700_000_000,
             last_played_at: None,
@@ -709,6 +755,8 @@ mod tests {
                 cpu_limit: 16,
                 low_vram_mode: true,
                 custom_env_json: "{\"WINEDLLOVERRIDES\":\"winhttp=n,b\"}".to_string(),
+                dll_overrides_json: "{\"disabled\":[\"version\"]}".to_string(),
+                auto_install_deps: false,
             })
             .expect("update");
 
@@ -721,6 +769,8 @@ mod tests {
         assert_eq!(updated.fps_limit, 60);
         assert_eq!(updated.cpu_limit, 16);
         assert!(updated.low_vram_mode);
+        assert_eq!(updated.dll_overrides_json, "{\"disabled\":[\"version\"]}");
+        assert!(!updated.auto_install_deps);
 
         db.touch_last_played("game-1", 1_700_000_999).expect("touch");
         let fetched = db.get_game("game-1").expect("get").expect("exists");
@@ -817,6 +867,8 @@ mod tests {
         assert_eq!(game.fps_limit, 0);
         assert_eq!(game.cpu_limit, 0);
         assert!(!game.low_vram_mode);
+        assert_eq!(game.dll_overrides_json, "{}");
+        assert!(game.auto_install_deps);
     }
 
     #[test]
@@ -844,6 +896,8 @@ mod tests {
             cpu_limit: 0,
             low_vram_mode: false,
             custom_env_json: json.to_string(),
+            dll_overrides_json: "{}".to_string(),
+            auto_install_deps: true,
         };
 
         assert!(db.update_game_settings(&make_update("[1,2,3]")).is_err());

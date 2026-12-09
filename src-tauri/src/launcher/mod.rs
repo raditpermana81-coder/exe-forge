@@ -13,9 +13,17 @@ use tauri::{AppHandle, Emitter};
 use walkdir::WalkDir;
 
 use crate::db::{Database, Game, GameSettingsUpdate, Runner};
+use crate::installer::run_winetricks_blocking;
 use crate::metadata::desktop_entry;
 use crate::paths::AppPaths;
 use crate::runner::{find_executable_in_path, resolve_umu_binary};
+use crate::scanner::{
+    self,
+    dll_detector::{active_override_stems, scan_directory_dlls, DllOverridesConfig},
+    PreLaunchScanReport, PreLaunchStatusEvent,
+};
+
+pub use crate::scanner::dll_detector::{detect_local_dll_overrides, merge_winedlloverrides};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemCapabilities {
@@ -48,6 +56,7 @@ pub struct LaunchPlan {
 pub struct LaunchPlanPreview {
     pub plan: LaunchPlan,
     pub detected_proxy_dlls: Vec<String>,
+    pub scan_report: PreLaunchScanReport,
     pub shader_cache_bytes: u64,
     pub warnings: Vec<String>,
 }
@@ -321,99 +330,6 @@ pub fn split_shell_args(input: &str) -> Vec<String> {
         args.push(current);
     }
     args
-}
-
-const PROXY_DLLS: &[&str] = &[
-    "version.dll",
-    "winmm.dll",
-    "winhttp.dll",
-    "dinput8.dll",
-    "dxgi.dll",
-    "dbghelp.dll",
-    "dsound.dll",
-    "msimg32.dll",
-    "cryptbase.dll",
-    "wsock32.dll",
-    "iphlpapi.dll",
-    "dwmapi.dll",
-    "xinput1_3.dll",
-    "xinput1_4.dll",
-    "d3d9.dll",
-    "d3d11.dll",
-    "d3d12.dll",
-    "opengl32.dll",
-    "uxtheme.dll",
-    "ole32.dll",
-];
-
-/// Scans direct files in `working_dir` for local Windows proxy DLLs that require
-/// `WINEDLLOVERRIDES="<name>=n,b"` so Wine loads the game's bundled DLL instead of builtin.
-pub fn detect_local_dll_overrides(working_dir: &Path) -> Vec<String> {
-    let mut found = Vec::new();
-    let Ok(entries) = fs::read_dir(working_dir) else {
-        return found;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let lower = name.to_lowercase();
-        if PROXY_DLLS.iter().any(|p| *p == lower) {
-            if let Some(stem) = lower.strip_suffix(".dll") {
-                found.push(stem.to_string());
-            }
-        }
-    }
-    found.sort();
-    found.dedup();
-    found
-}
-
-/// Merges auto-detected local proxy DLLs into `WINEDLLOVERRIDES` using exact stem matching,
-/// ensuring user overrides (e.g. `version=d` or `version.dll=b`) are respected without false
-/// substring collisions (e.g. `custom_version=d` does not block `version=n,b`).
-pub fn merge_winedlloverrides(existing: &str, auto_dlls: &[String]) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    let mut seen_stems: HashSet<String> = HashSet::new();
-
-    for raw in existing.split(';') {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some((lhs, _)) = trimmed.split_once('=') {
-            for token in lhs.split(',') {
-                let norm = token
-                    .trim()
-                    .to_lowercase()
-                    .strip_suffix(".dll")
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| token.trim().to_lowercase());
-                if !norm.is_empty() {
-                    seen_stems.insert(norm);
-                }
-            }
-        }
-        parts.push(trimmed.to_string());
-    }
-
-    for dll in auto_dlls {
-        let norm = dll
-            .trim()
-            .to_lowercase()
-            .strip_suffix(".dll")
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| dll.trim().to_lowercase());
-        if !norm.is_empty() && seen_stems.insert(norm.clone()) {
-            parts.push(format!("{}=n,b", norm));
-        }
-    }
-
-    parts.join(";")
 }
 
 /// Merges comma-separated flags (such as `VKD3D_CONFIG`), preserving order and deduplicating.
@@ -766,9 +682,11 @@ pub fn build_launch_command(
         }
     }
 
-    // 8. Auto-detect local proxy DLLs (version.dll, dinput8.dll, etc.) using exact stem matching
+    // 8. Auto-detect local mod/proxy DLLs (respecting per-game toggles) using exact stem matching
     if working_dir_path.is_dir() {
-        let auto_dlls = detect_local_dll_overrides(working_dir_path);
+        let dll_cfg = DllOverridesConfig::from_json(&game.dll_overrides_json);
+        let detected = scan_directory_dlls(working_dir_path, &dll_cfg);
+        let auto_dlls = active_override_stems(&detected);
         if !auto_dlls.is_empty() {
             let existing = env.get("WINEDLLOVERRIDES").cloned().unwrap_or_default();
             let merged = merge_winedlloverrides(&existing, &auto_dlls);
@@ -953,6 +871,8 @@ fn apply_draft_to_game(mut game: Game, draft: &GameSettingsUpdate) -> Game {
     game.cpu_limit = draft.cpu_limit;
     game.low_vram_mode = draft.low_vram_mode;
     game.custom_env_json = draft.custom_env_json.clone();
+    game.dll_overrides_json = draft.dll_overrides_json.clone();
+    game.auto_install_deps = draft.auto_install_deps;
     game
 }
 
@@ -986,11 +906,15 @@ pub fn preview_game_launch(
     let caps = detect_system_capabilities();
     let plan = build_launch_command(&game, &runner, &umu_bin, &caps);
     let working_dir_path = Path::new(&game.working_dir);
-    let detected_proxy_dlls = if working_dir_path.is_dir() {
-        detect_local_dll_overrides(working_dir_path)
-    } else {
-        Vec::new()
-    };
+    let scan_report = scanner::scan_for_launch(
+        Path::new(&game.exe_path),
+        working_dir_path,
+        Path::new(&game.prefix_path),
+        &game.dll_overrides_json,
+        &game.custom_env_json,
+        Some(&umu_bin),
+    );
+    let detected_proxy_dlls = active_override_stems(&scan_report.detected_dlls);
 
     let prefix = Path::new(&game.prefix_path);
     let shader_cache_bytes =
@@ -1066,10 +990,17 @@ pub fn preview_game_launch(
                 .to_string(),
         );
     }
+    if !scan_report.missing_verbs.is_empty() && scan_report.installer_tool.is_none() {
+        warnings.push(format!(
+            "Runtime Windows belum terpasang ({}) dan winetricks/protontricks tidak ditemukan di sistem.",
+            scan_report.missing_verbs.join(", ")
+        ));
+    }
 
     Ok(LaunchPlanPreview {
         plan,
         detected_proxy_dlls,
+        scan_report,
         shader_cache_bytes,
         warnings,
     })
@@ -1141,6 +1072,8 @@ pub fn apply_recommended_boost_with_caps(
         cpu_limit: recommended_cpu_limit,
         low_vram_mode: false,
         custom_env_json: cleaned_custom_env,
+        dll_overrides_json: game.dll_overrides_json.clone(),
+        auto_install_deps: game.auto_install_deps,
     };
 
     let updated = db.update_game_settings(&update)?;
@@ -1184,6 +1117,142 @@ pub fn clear_game_shader_cache(
 
     let _ = fs::create_dir_all(prefix.join("shadercache"));
     Ok(freed)
+}
+
+fn emit_prelaunch(
+    app: Option<&AppHandle>,
+    game_id: &str,
+    stage: &str,
+    message: impl Into<String>,
+    is_warning: bool,
+) {
+    if let Some(handle) = app {
+        let _ = handle.emit(
+            "prelaunch-status",
+            PreLaunchStatusEvent {
+                game_id: game_id.to_string(),
+                stage: stage.to_string(),
+                message: message.into(),
+                is_warning,
+            },
+        );
+    }
+}
+
+fn log_prelaunch_line(
+    shared_log: &Arc<Mutex<Option<BufWriter<File>>>>,
+    echo_stderr: bool,
+    line: &str,
+) {
+    if echo_stderr {
+        eprintln!("[PreLaunch] {}", line);
+    }
+    if let Ok(mut guard) = shared_log.lock() {
+        if let Some(ref mut w) = *guard {
+            let _ = writeln!(w, "[PRELAUNCH] {}", line);
+            let _ = w.flush();
+        }
+    }
+}
+
+fn run_prelaunch_scan_and_install(
+    app: Option<&AppHandle>,
+    game: &Game,
+    umu_bin: &Path,
+    runner_path: &Path,
+    logs_dir: &Path,
+    shared_log: &Arc<Mutex<Option<BufWriter<File>>>>,
+    echo_stderr: bool,
+) {
+    let scan = scanner::scan_for_launch(
+        Path::new(&game.exe_path),
+        Path::new(&game.working_dir),
+        Path::new(&game.prefix_path),
+        &game.dll_overrides_json,
+        &game.custom_env_json,
+        Some(umu_bin),
+    );
+
+    if let Some(ref overrides) = scan.effective_winedlloverrides {
+        let msg = format!("DLL Overrides aktif: WINEDLLOVERRIDES={}", overrides);
+        log_prelaunch_line(shared_log, echo_stderr, &msg);
+        emit_prelaunch(app, &game.id, "dll-overrides", msg, false);
+    } else {
+        log_prelaunch_line(
+            shared_log,
+            echo_stderr,
+            "Tidak ada proxy/mod DLL override lokal yang aktif.",
+        );
+    }
+
+    if !scan.required_runtimes.is_empty() {
+        let summary: Vec<String> = scan
+            .required_runtimes
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} ({})",
+                    r.verb,
+                    if r.installed { "terpasang" } else { "hilang" }
+                )
+            })
+            .collect();
+        let msg = format!("PE IAT Runtime ({}): {}", scan.arch, summary.join(", "));
+        log_prelaunch_line(shared_log, echo_stderr, &msg);
+        emit_prelaunch(app, &game.id, "pe-scan", msg, false);
+    }
+
+    if game.auto_install_deps && !scan.missing_verbs.is_empty() {
+        if let Some(ref tool) = scan.installer_tool {
+            let msg = format!(
+                "Memasang runtime Windows hilang ({}) secara otomatis via {}...",
+                scan.missing_verbs.join(", "),
+                tool
+            );
+            log_prelaunch_line(shared_log, echo_stderr, &msg);
+            emit_prelaunch(app, &game.id, "installing-deps", msg, false);
+
+            let wt_log = logs_dir.join(format!("{}-winetricks.log", game.id));
+            match run_winetricks_blocking(
+                None,
+                &game.id,
+                Some(umu_bin),
+                runner_path,
+                Path::new(&game.prefix_path),
+                &scan.missing_verbs,
+                &wt_log,
+            ) {
+                Ok(()) => {
+                    scanner::record_installed_verbs_in_prefix(
+                        Path::new(&game.prefix_path),
+                        &scan.missing_verbs,
+                    );
+                    let ok_msg = format!(
+                        "Runtime selesai dipasang: {}",
+                        scan.missing_verbs.join(", ")
+                    );
+                    log_prelaunch_line(shared_log, echo_stderr, &ok_msg);
+                    emit_prelaunch(app, &game.id, "deps-ready", ok_msg, false);
+                }
+                Err(err) => {
+                    let warn_msg = format!(
+                        "Peringatan pemasangan runtime ({}): {} — melanjutkan peluncuran game.",
+                        scan.missing_verbs.join(", "),
+                        err
+                    );
+                    log_prelaunch_line(shared_log, echo_stderr, &warn_msg);
+                    emit_prelaunch(app, &game.id, "deps-warning", warn_msg, true);
+                }
+            }
+        } else {
+            let warn_msg = format!(
+                "Runtime hilang ({}), namun winetricks/protontricks tidak tersedia — melanjutkan peluncuran game.",
+                scan.missing_verbs.join(", ")
+            );
+            log_prelaunch_line(shared_log, echo_stderr, &warn_msg);
+            emit_prelaunch(app, &game.id, "deps-missing-tool", warn_msg, true);
+        }
+    }
 }
 
 /// Launches a game asynchronously from the GUI, tracking its PID and writing logs.
@@ -1233,31 +1302,11 @@ pub fn launch_game_async(
     let log_profile_summary = format_launch_profile_summary(&game, &caps);
     let log_env_snapshot = plan.env.clone();
 
-    let mut cmd = Command::new(&plan.program);
-    cmd.args(&plan.args)
-        .envs(&plan.env)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    if Path::new(&plan.working_dir).is_dir() {
-        cmd.current_dir(&plan.working_dir);
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Gagal menjalankan '{}': {}", plan.program, e))?;
-
-    let pid = child.id();
+    // Register running slot immediately so double-clicks and pre-launch runtime checks are serialized
     tracker.insert(
         game.id.clone(),
         RunningProcess {
-            pid,
+            pid: 0,
             prefix_path: game.prefix_path.clone(),
             proton_path: runner.install_path.clone(),
         },
@@ -1275,10 +1324,13 @@ pub fn launch_game_async(
 
     let game_id_owned = game.id.clone();
     let db_path = paths.db_path.clone();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let logs_dir = paths.logs_dir.clone();
+    let runner_path = runner.install_path.clone();
+    let umu_bin_owned = umu_bin.clone();
 
     std::thread::spawn(move || {
+        use tauri::Manager;
+
         let log_writer = File::create(&log_path).ok().map(BufWriter::new);
         let shared_log = Arc::new(Mutex::new(log_writer));
         if let Ok(mut guard) = shared_log.lock() {
@@ -1292,6 +1344,82 @@ pub fn launch_game_async(
                 );
             }
         }
+
+        run_prelaunch_scan_and_install(
+            Some(&app),
+            &game,
+            &umu_bin_owned,
+            Path::new(&runner_path),
+            &logs_dir,
+            &shared_log,
+            false,
+        );
+
+        let still_active = app
+            .try_state::<crate::AppState>()
+            .is_none_or(|s| s.tracker.is_running(&game_id_owned));
+        if !still_active {
+            let _ = app.emit(
+                "game-status",
+                GameStatusEvent {
+                    game_id: game_id_owned,
+                    running: false,
+                    exit_code: None,
+                    error: None,
+                },
+            );
+            return;
+        }
+
+        let mut cmd = Command::new(&plan.program);
+        cmd.args(&plan.args)
+            .envs(&plan.env)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if Path::new(&plan.working_dir).is_dir() {
+            cmd.current_dir(&plan.working_dir);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(state) = app.try_state::<crate::AppState>() {
+                    state.tracker.remove(&game_id_owned);
+                }
+                let _ = app.emit(
+                    "game-status",
+                    GameStatusEvent {
+                        game_id: game_id_owned,
+                        running: false,
+                        exit_code: None,
+                        error: Some(format!("Gagal menjalankan '{}': {}", plan.program, e)),
+                    },
+                );
+                return;
+            }
+        };
+
+        let pid = child.id();
+        if let Some(state) = app.try_state::<crate::AppState>() {
+            state.tracker.insert(
+                game_id_owned.clone(),
+                RunningProcess {
+                    pid,
+                    prefix_path: game.prefix_path.clone(),
+                    proton_path: runner_path.clone(),
+                },
+            );
+        }
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
 
         let (out_done_tx, out_done_rx) = mpsc::channel::<()>();
         let log_out = Arc::clone(&shared_log);
@@ -1354,7 +1482,6 @@ pub fn launch_game_async(
             }
         }
 
-        use tauri::Manager;
         let was_tracked = if let Some(state) = app.try_state::<crate::AppState>() {
             state.tracker.remove(&game_id_owned).is_some()
         } else {
@@ -1440,6 +1567,16 @@ pub fn launch_game_headless(game_id: &str) -> Result<i32, String> {
             );
         }
     }
+
+    run_prelaunch_scan_and_install(
+        None,
+        &game,
+        &umu_bin,
+        Path::new(&runner.install_path),
+        &paths.logs_dir,
+        &shared_log,
+        true,
+    );
 
     let mut cmd = Command::new(&plan.program);
     cmd.args(&plan.args)
@@ -1530,6 +1667,10 @@ pub fn stop_game_process(tracker: &ProcessTracker, game_id: &str) -> Result<(), 
     let proc_info = tracker
         .remove(game_id)
         .ok_or_else(|| "Game tidak sedang berjalan.".to_string())?;
+
+    if proc_info.pid == 0 {
+        return Ok(());
+    }
 
     #[cfg(unix)]
     {
@@ -1671,6 +1812,8 @@ mod tests {
             cpu_limit: 0,
             low_vram_mode: false,
             custom_env_json: "{\"MY_FLAG\":\"abc\"}".to_string(),
+            dll_overrides_json: "{}".to_string(),
+            auto_install_deps: true,
             desktop_entry_path: None,
             created_at: 0,
             last_played_at: None,
@@ -2083,6 +2226,8 @@ mod tests {
             cpu_limit: 16,
             low_vram_mode: true,
             custom_env_json: "{\"PROTON_USE_WINED3D\":\"1\"}".to_string(),
+            dll_overrides_json: "{}".to_string(),
+            auto_install_deps: true,
         };
 
         let preview = preview_game_launch(&db, &paths, &game.id, Some(&draft)).unwrap();

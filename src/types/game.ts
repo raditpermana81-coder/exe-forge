@@ -1,6 +1,81 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { isTauriRuntime, previewApi } from "../utils/previewMock";
 
+export interface DetectedDll {
+  stem: string;
+  file_name: string;
+  category: "proxy" | "local" | string;
+  default_enabled: boolean;
+  enabled: boolean;
+  reason: string;
+}
+
+export interface DllOverridesConfig {
+  disabled: string[];
+  enabled: string[];
+}
+
+export interface RuntimeRequirement {
+  verb: string;
+  label: string;
+  triggered_by: string[];
+  installed: boolean;
+}
+
+export interface PreLaunchScanReport {
+  exe_path: string;
+  arch: string;
+  detected_dlls: DetectedDll[];
+  effective_winedlloverrides: string | null;
+  required_runtimes: RuntimeRequirement[];
+  missing_verbs: string[];
+  installer_tool: string | null;
+}
+
+export interface PreLaunchStatusEvent {
+  game_id: string;
+  stage: string;
+  message: string;
+  is_warning: boolean;
+}
+
+export function parseDllOverridesConfig(raw: string | null | undefined): DllOverridesConfig {
+  if (!raw || !raw.trim()) return { disabled: [], enabled: [] };
+  try {
+    const parsed = JSON.parse(raw) as Partial<DllOverridesConfig>;
+    return {
+      disabled: Array.isArray(parsed.disabled) ? parsed.disabled : [],
+      enabled: Array.isArray(parsed.enabled) ? parsed.enabled : [],
+    };
+  } catch {
+    return { disabled: [], enabled: [] };
+  }
+}
+
+export function toggleDllOverrideJson(raw: string | null | undefined, dll: DetectedDll): string {
+  const cfg = parseDllOverridesConfig(raw);
+  const stem = dll.stem.toLowerCase();
+  const nextDisabled = cfg.disabled.filter((s) => s.toLowerCase() !== stem);
+  const nextEnabled = cfg.enabled.filter((s) => s.toLowerCase() !== stem);
+
+  const currentlyEnabled = isDllOverrideEnabled(cfg, dll);
+  const targetEnabled = !currentlyEnabled;
+  if (dll.default_enabled) {
+    if (!targetEnabled) nextDisabled.push(stem);
+  } else if (targetEnabled) {
+    nextEnabled.push(stem);
+  }
+  return JSON.stringify({ disabled: nextDisabled, enabled: nextEnabled });
+}
+
+export function isDllOverrideEnabled(cfg: DllOverridesConfig, dll: DetectedDll): boolean {
+  const stem = dll.stem.toLowerCase();
+  if (dll.default_enabled) {
+    return !cfg.disabled.some((s) => s.toLowerCase() === stem);
+  }
+  return cfg.enabled.some((s) => s.toLowerCase() === stem);
+}
+
 export interface Game {
   id: string;
   name: string;
@@ -24,6 +99,8 @@ export interface Game {
   cpu_limit: number;
   low_vram_mode: boolean;
   custom_env_json: string;
+  dll_overrides_json: string;
+  auto_install_deps: boolean;
   desktop_entry_path: string | null;
   created_at: number;
   last_played_at: number | null;
@@ -48,6 +125,8 @@ export interface GameSettingsUpdate {
   cpu_limit: number;
   low_vram_mode: boolean;
   custom_env_json: string;
+  dll_overrides_json: string;
+  auto_install_deps: boolean;
 }
 
 export interface Runner {
@@ -104,6 +183,7 @@ export interface LaunchPlan {
 export interface LaunchPlanPreview {
   plan: LaunchPlan;
   detected_proxy_dlls: string[];
+  scan_report: PreLaunchScanReport;
   shader_cache_bytes: number;
   warnings: string[];
 }
@@ -135,6 +215,8 @@ export interface InstallerInspection {
   arch: string;
   recommended_verbs: string[];
   imported_dlls: string[];
+  detected_dlls?: DetectedDll[];
+  runtime_requirements?: RuntimeRequirement[];
   icon_path: string | null;
   installer_exit_code: number | null;
 }
@@ -147,6 +229,7 @@ export interface FinalizeInstallRequest {
   runner_id: string;
   install_type: "installer" | "portable";
   winetricks_verbs: string[];
+  dll_overrides_json?: string;
   icon_path: string | null;
   create_desktop_shortcut: boolean;
 }
@@ -333,6 +416,10 @@ export const api = {
           draft: draft ?? null,
         })
       : previewApi.previewLaunchPlan(gameId, draft),
+  scanGameDependencies: (gameId: string) =>
+    isTauriRuntime()
+      ? invoke<PreLaunchScanReport>("scan_game_dependencies", { gameId })
+      : previewApi.scanGameDependencies(gameId),
   applyRecommendedBoost: (gameId: string) =>
     isTauriRuntime()
       ? invoke<Game>("apply_recommended_boost", { gameId })

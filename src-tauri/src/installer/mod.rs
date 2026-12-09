@@ -18,6 +18,9 @@ use crate::metadata;
 use crate::metadata::desktop_entry;
 use crate::paths::AppPaths;
 use crate::runner;
+use crate::scanner;
+use crate::scanner::dll_detector::{scan_directory_dlls, DetectedDll, DllOverridesConfig};
+use crate::scanner::pe_scanner::{map_dlls_to_requirements, RuntimeRequirement};
 
 use self::pe_analyzer::{analyze_pe, extract_best_icon_png, PeAnalysis};
 use self::snapshot::{diff_and_rank_exes, snapshot_exes, ExeCandidate};
@@ -39,6 +42,8 @@ pub struct InstallerInspection {
     pub arch: String,
     pub recommended_verbs: Vec<String>,
     pub imported_dlls: Vec<String>,
+    pub detected_dlls: Vec<DetectedDll>,
+    pub runtime_requirements: Vec<RuntimeRequirement>,
     pub icon_path: Option<String>,
     pub installer_exit_code: Option<i32>,
 }
@@ -52,6 +57,8 @@ pub struct FinalizeInstallRequest {
     pub runner_id: String,
     pub install_type: String, // "installer" | "portable"
     pub winetricks_verbs: Vec<String>,
+    #[serde(default)]
+    pub dll_overrides_json: Option<String>,
     pub icon_path: Option<String>,
     pub create_desktop_shortcut: bool,
 }
@@ -342,6 +349,12 @@ pub async fn run_exe_installer(
         ),
     );
 
+    let detected_dlls = top_exe
+        .parent()
+        .map(|dir| scan_directory_dlls(dir, &DllOverridesConfig::default()))
+        .unwrap_or_default();
+    let runtime_requirements = map_dlls_to_requirements(&analysis.imported_dlls);
+
     Ok(InstallerInspection {
         game_id,
         prefix_path: prefix_path.to_string_lossy().to_string(),
@@ -351,6 +364,8 @@ pub async fn run_exe_installer(
         arch: analysis.arch,
         recommended_verbs: analysis.recommended_verbs,
         imported_dlls: analysis.imported_dlls,
+        detected_dlls,
+        runtime_requirements,
         icon_path,
         installer_exit_code: exit_code,
     })
@@ -415,6 +430,12 @@ pub async fn inspect_portable_exe(
         reason: "Game portable pilihan pengguna".to_string(),
     };
 
+    let detected_dlls = exe
+        .parent()
+        .map(|dir| scan_directory_dlls(dir, &DllOverridesConfig::default()))
+        .unwrap_or_default();
+    let runtime_requirements = map_dlls_to_requirements(&analysis.imported_dlls);
+
     Ok(InstallerInspection {
         game_id,
         prefix_path: prefix_path.to_string_lossy().to_string(),
@@ -424,6 +445,8 @@ pub async fn inspect_portable_exe(
         arch: analysis.arch,
         recommended_verbs: analysis.recommended_verbs,
         imported_dlls: analysis.imported_dlls,
+        detected_dlls,
+        runtime_requirements,
         icon_path,
         installer_exit_code: Some(0),
     })
@@ -490,6 +513,8 @@ pub async fn finalize_install(
                 "installing-deps",
                 format!("Peringatan winetricks: {}", err),
             );
+        } else {
+            scanner::record_installed_verbs_in_prefix(&prefix_path, &req.winetricks_verbs);
         }
     }
 
@@ -538,6 +563,8 @@ pub async fn finalize_install(
         cpu_limit: 0,
         low_vram_mode: false,
         custom_env_json: "{}".to_string(),
+        dll_overrides_json: req.dll_overrides_json.unwrap_or_else(|| "{}".to_string()),
+        auto_install_deps: true,
         desktop_entry_path: None,
         created_at: Utc::now().timestamp(),
         last_played_at: None,
@@ -618,7 +645,29 @@ pub fn run_winetricks_blocking(
         return Ok(());
     }
 
-    Err("Binary `winetricks` maupun `umu-run` tidak ditemukan di sistem.".to_string())
+    if let Some(pt) = runner::find_executable_in_path("protontricks") {
+        let joined_verbs = verbs.join(" ");
+        let mut cmd = Command::new(pt);
+        cmd.args(["--no-bwrap", "-c", &format!("winetricks -q {}", joined_verbs)])
+            .env("WINEPREFIX", prefix_path)
+            .env("PROTONPATH", proton_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let code = stream_command(app, job_id, "installing-deps", cmd, log_path)?;
+        if code != Some(0) {
+            return Err(format!(
+                "Protontricks gagal dijalankan (exit code: {:?})",
+                code
+            ));
+        }
+        return Ok(());
+    }
+
+    Err(
+        "Binary `winetricks`, `protontricks`, maupun `umu-run` tidak ditemukan di sistem."
+            .to_string(),
+    )
 }
 
 fn resolve_proton_runner(db: &Database, runner_id: Option<&str>) -> Result<crate::db::Runner, String> {

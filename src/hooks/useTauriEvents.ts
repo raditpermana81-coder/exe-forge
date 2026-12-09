@@ -5,12 +5,14 @@ import type {
   DownloadProgressEvent,
   GameStatusEvent,
   InstallLogEvent,
+  PreLaunchStatusEvent,
 } from "../types/game";
 import { isTauriRuntime, registerPreviewListeners } from "../utils/previewMock";
 
 interface UseTauriEventsOptions {
   onExeDropped?: (filePath: string) => void;
   onGameStatus?: (event: GameStatusEvent) => void;
+  onPreLaunchStatus?: (event: PreLaunchStatusEvent) => void;
 }
 
 export function useTauriEvents(options: UseTauriEventsOptions) {
@@ -21,8 +23,10 @@ export function useTauriEvents(options: UseTauriEventsOptions) {
 
   const onExeDroppedRef = useRef(options.onExeDropped);
   const onGameStatusRef = useRef(options.onGameStatus);
+  const onPreLaunchStatusRef = useRef(options.onPreLaunchStatus);
   onExeDroppedRef.current = options.onExeDropped;
   onGameStatusRef.current = options.onGameStatus;
+  onPreLaunchStatusRef.current = options.onPreLaunchStatus;
 
   const clearInstallLogs = () => setInstallLogs([]);
 
@@ -79,6 +83,15 @@ export function useTauriEvents(options: UseTauriEventsOptions) {
           onGameStatusRef.current?.(ev.payload);
         });
         unlisteners.push(u3);
+
+        const uPre = await listen<PreLaunchStatusEvent>(
+          "prelaunch-status",
+          (ev) => {
+            if (!active) return;
+            onPreLaunchStatusRef.current?.(ev.payload);
+          }
+        );
+        unlisteners.push(uPre);
 
         const win = getCurrentWebviewWindow();
         const u4 = await win.onDragDropEvent((event) => {

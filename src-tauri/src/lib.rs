@@ -5,6 +5,7 @@ pub mod launcher;
 pub mod metadata;
 pub mod paths;
 pub mod runner;
+pub mod scanner;
 
 use tauri::Manager;
 
@@ -86,6 +87,7 @@ pub fn run() {
             commands::preview_launch_plan,
             commands::apply_recommended_boost,
             commands::clear_shader_cache,
+            commands::scan_game_dependencies,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ExeForge Tauri application");

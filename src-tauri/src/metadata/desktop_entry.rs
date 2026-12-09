@@ -125,6 +125,8 @@ mod tests {
             cpu_limit: 0,
             low_vram_mode: false,
             custom_env_json: "{}".to_string(),
+            dll_overrides_json: "{}".to_string(),
+            auto_install_deps: true,
             desktop_entry_path: None,
             created_at: 0,
             last_played_at: None,
