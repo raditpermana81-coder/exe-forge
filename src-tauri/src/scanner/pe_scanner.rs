@@ -27,6 +27,141 @@ pub struct PeRuntimeScan {
     pub requirements: Vec<RuntimeRequirement>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameCompatProfile {
+    pub arch: String,         // "x86" | "x64" | "unknown"
+    pub graphics_api: String, // "dx12" | "dx11" | "dx10" | "dx9" | "dx8" | "vulkan" | "opengl" | "unknown"
+    pub compat_tier: String,  // "legacy" | "modern" | "unknown"
+    pub summary: String,      // e.g. "Klasik 32-bit · DirectX 9"
+}
+
+impl GameCompatProfile {
+    pub fn is_legacy(&self) -> bool {
+        self.compat_tier == "legacy"
+    }
+}
+
+fn api_display_label(api: &str) -> Option<&'static str> {
+    match api {
+        "dx12" => Some("DirectX 12"),
+        "dx11" => Some("DirectX 11"),
+        "dx10" => Some("DirectX 10"),
+        "dx9" => Some("DirectX 9"),
+        "dx8" => Some("DirectX 8/DDraw"),
+        "vulkan" => Some("Vulkan"),
+        "opengl" => Some("OpenGL"),
+        _ => None,
+    }
+}
+
+fn detect_graphics_api(imported_dlls: &[String]) -> String {
+    let mut has_dx12 = false;
+    let mut has_vulkan = false;
+    let mut has_dx11 = false;
+    let mut has_dx10 = false;
+    let mut has_dx9 = false;
+    let mut has_dx8 = false;
+    let mut has_opengl = false;
+    let mut has_dxgi = false;
+
+    for dll in imported_dlls {
+        let low = dll.trim().to_lowercase();
+        if low == "d3d12.dll" || low == "d3d12core.dll" {
+            has_dx12 = true;
+        } else if low == "vulkan-1.dll" {
+            has_vulkan = true;
+        } else if low == "d3d11.dll" || low.starts_with("d3dx11_") {
+            has_dx11 = true;
+        } else if low == "d3d10.dll" || low == "d3d10_1.dll" || low.starts_with("d3dx10_") {
+            has_dx10 = true;
+        } else if low == "d3d9.dll" || low.starts_with("d3dx9_") {
+            has_dx9 = true;
+        } else if low == "d3d8.dll" || low == "ddraw.dll" || low == "d3dim.dll" {
+            has_dx8 = true;
+        } else if low == "opengl32.dll" {
+            has_opengl = true;
+        } else if low == "dxgi.dll" {
+            has_dxgi = true;
+        }
+    }
+
+    if has_dx12 {
+        "dx12"
+    } else if has_vulkan {
+        "vulkan"
+    } else if has_dx11 {
+        "dx11"
+    } else if has_dx10 {
+        "dx10"
+    } else if has_dx9 {
+        "dx9"
+    } else if has_dx8 {
+        "dx8"
+    } else if has_opengl {
+        "opengl"
+    } else if has_dxgi {
+        "dx11"
+    } else {
+        "unknown"
+    }
+    .to_string()
+}
+
+/// Classifies a Windows `.exe` into a universal compatibility tier (`legacy`, `modern`, or `unknown`)
+/// based on CPU architecture and PE Import Address Table graphics APIs.
+pub fn classify_pe_profile(arch: &str, imported_dlls: &[String]) -> GameCompatProfile {
+    let normalized_arch = match arch {
+        "x86" | "x64" => arch,
+        _ => "unknown",
+    };
+    let graphics_api = detect_graphics_api(imported_dlls);
+
+    let compat_tier = if normalized_arch == "x86" || matches!(graphics_api.as_str(), "dx8" | "dx9")
+    {
+        "legacy"
+    } else if normalized_arch == "x64" {
+        "modern"
+    } else {
+        "unknown"
+    };
+
+    let summary = match compat_tier {
+        "legacy" => {
+            let bitness = match normalized_arch {
+                "x86" => "32-bit",
+                "x64" => "64-bit",
+                _ => "Klasik",
+            };
+            if let Some(api_label) = api_display_label(&graphics_api) {
+                if bitness == "Klasik" {
+                    format!("Klasik · {}", api_label)
+                } else {
+                    format!("Klasik {} · {}", bitness, api_label)
+                }
+            } else if bitness == "Klasik" {
+                "Klasik".to_string()
+            } else {
+                format!("Klasik {}", bitness)
+            }
+        }
+        "modern" => {
+            if let Some(api_label) = api_display_label(&graphics_api) {
+                format!("Modern 64-bit · {}", api_label)
+            } else {
+                "Modern 64-bit".to_string()
+            }
+        }
+        _ => "Tidak diketahui".to_string(),
+    };
+
+    GameCompatProfile {
+        arch: normalized_arch.to_string(),
+        graphics_api,
+        compat_tier: compat_tier.to_string(),
+        summary,
+    }
+}
+
 fn verb_label(verb: &str) -> &'static str {
     match verb {
         "vcrun2022" => "Visual C++ 2022",
@@ -186,25 +321,13 @@ pub fn is_verb_installed_in_prefix(prefix_path: &Path, verb: &str) -> bool {
     }
 }
 
-/// Parses the PE header / Import Address Table of `exe_path` natively via `goblin`
-/// (with an mtime/size-keyed process cache and 512 MiB safety cap) and checks whether
-/// each required runtime is already installed in `prefix_path`.
-pub fn scan_pe_runtimes(exe_path: &Path, prefix_path: &Path) -> PeRuntimeScan {
-    let Ok(meta) = fs::metadata(exe_path) else {
-        return PeRuntimeScan {
-            arch: "unknown".to_string(),
-            imported_dlls: Vec::new(),
-            requirements: Vec::new(),
-        };
-    };
-
+/// Reads PE architecture and imported DLLs from `exe_path` via `goblin`,
+/// using the shared mtime/size-keyed `PE_SCAN_CACHE` and 512 MiB safety limit.
+pub fn read_pe_arch_and_imports(exe_path: &Path) -> Option<(String, Vec<String>)> {
+    let meta = fs::metadata(exe_path).ok()?;
     let file_len = meta.len();
     if file_len == 0 || file_len > MAX_PE_SCAN_BYTES {
-        return PeRuntimeScan {
-            arch: "unknown".to_string(),
-            imported_dlls: Vec::new(),
-            requirements: Vec::new(),
-        };
+        return None;
     }
 
     let modified_secs = meta
@@ -220,37 +343,43 @@ pub fn scan_pe_runtimes(exe_path: &Path, prefix_path: &Path) -> PeRuntimeScan {
         .lock()
         .ok()
         .and_then(|guard| guard.get(&cache_key).cloned());
+    if let Some(hit) = cached {
+        return Some(hit);
+    }
 
-    let (arch, imported_dlls) = if let Some((cached_arch, cached_dlls)) = cached {
-        (cached_arch, cached_dlls)
-    } else {
-        let Ok(bytes) = fs::read(exe_path) else {
-            return PeRuntimeScan {
-                arch: "unknown".to_string(),
-                imported_dlls: Vec::new(),
-                requirements: Vec::new(),
-            };
-        };
+    let bytes = fs::read(exe_path).ok()?;
+    let pe = PE::parse(&bytes).ok()?;
+    let arch = if pe.is_64 { "x64" } else { "x86" }.to_string();
+    let imported_dlls: Vec<String> = pe.libraries.iter().map(|s| s.to_string()).collect();
 
-        let Ok(pe) = PE::parse(&bytes) else {
-            return PeRuntimeScan {
-                arch: "unknown".to_string(),
-                imported_dlls: Vec::new(),
-                requirements: Vec::new(),
-            };
-        };
-
-        let arch = if pe.is_64 { "x64" } else { "x86" }.to_string();
-        let imported_dlls: Vec<String> = pe.libraries.iter().map(|s| s.to_string()).collect();
-
-        if let Ok(mut guard) = cache.lock() {
-            if guard.len() > 64 {
-                guard.clear();
-            }
-            guard.insert(cache_key, (arch.clone(), imported_dlls.clone()));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 64 {
+            guard.clear();
         }
+        guard.insert(cache_key, (arch.clone(), imported_dlls.clone()));
+    }
 
-        (arch, imported_dlls)
+    Some((arch, imported_dlls))
+}
+
+/// Detects the compatibility profile (`legacy` vs `modern` vs `unknown`) of an `.exe` file.
+pub fn detect_exe_profile(exe_path: &Path) -> GameCompatProfile {
+    match read_pe_arch_and_imports(exe_path) {
+        Some((arch, imported_dlls)) => classify_pe_profile(&arch, &imported_dlls),
+        None => classify_pe_profile("unknown", &[]),
+    }
+}
+
+/// Parses the PE header / Import Address Table of `exe_path` natively via `goblin`
+/// (with an mtime/size-keyed process cache and 512 MiB safety cap) and checks whether
+/// each required runtime is already installed in `prefix_path`.
+pub fn scan_pe_runtimes(exe_path: &Path, prefix_path: &Path) -> PeRuntimeScan {
+    let Some((arch, imported_dlls)) = read_pe_arch_and_imports(exe_path) else {
+        return PeRuntimeScan {
+            arch: "unknown".to_string(),
+            imported_dlls: Vec::new(),
+            requirements: Vec::new(),
+        };
     };
 
     let mut requirements = map_dlls_to_requirements(&imported_dlls);
@@ -327,5 +456,67 @@ mod tests {
         assert!(!is_verb_installed_in_prefix(pfx, "d3dcompiler_47"));
         fs::write(pfx.join("winetricks.log"), "vcrun2022\nd3dcompiler_47\n").unwrap();
         assert!(is_verb_installed_in_prefix(pfx, "d3dcompiler_47"));
+    }
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn test_classify_pe_profile_universal_cases() {
+        let lego = classify_pe_profile("x86", &s(&["d3dx9_41.dll", "d3d9.dll", "KERNEL32.dll"]));
+        assert!(lego.is_legacy());
+        assert_eq!(lego.graphics_api, "dx9");
+        assert_eq!(lego.summary, "Klasik 32-bit · DirectX 9");
+
+        let dx8 = classify_pe_profile("x86", &s(&["ddraw.dll", "USER32.dll"]));
+        assert!(dx8.is_legacy());
+        assert_eq!(dx8.graphics_api, "dx8");
+        assert_eq!(dx8.summary, "Klasik 32-bit · DirectX 8/DDraw");
+
+        let x86_dx11 = classify_pe_profile("x86", &s(&["d3d11.dll", "dxgi.dll"]));
+        assert!(x86_dx11.is_legacy());
+        assert_eq!(x86_dx11.graphics_api, "dx11");
+        assert_eq!(x86_dx11.summary, "Klasik 32-bit · DirectX 11");
+
+        let x64_dx9 = classify_pe_profile("x64", &s(&["d3d9.dll", "KERNEL32.dll"]));
+        assert!(x64_dx9.is_legacy());
+        assert_eq!(x64_dx9.graphics_api, "dx9");
+        assert_eq!(x64_dx9.summary, "Klasik 64-bit · DirectX 9");
+
+        let fc27 = classify_pe_profile(
+            "x64",
+            &s(&["VCRUNTIME140.dll", "d3d11.dll", "dxgi.dll", "KERNEL32.DLL"]),
+        );
+        assert!(!fc27.is_legacy());
+        assert_eq!(fc27.compat_tier, "modern");
+        assert_eq!(fc27.graphics_api, "dx11");
+        assert_eq!(fc27.summary, "Modern 64-bit · DirectX 11");
+
+        let dx12_over_dx11 =
+            classify_pe_profile("x64", &s(&["d3d9.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll"]));
+        assert!(!dx12_over_dx11.is_legacy());
+        assert_eq!(dx12_over_dx11.graphics_api, "dx12");
+        assert_eq!(dx12_over_dx11.summary, "Modern 64-bit · DirectX 12");
+
+        let unity_stub = classify_pe_profile("x64", &s(&["UnityPlayer.dll", "KERNEL32.dll"]));
+        assert!(!unity_stub.is_legacy());
+        assert_eq!(unity_stub.compat_tier, "modern");
+        assert_eq!(unity_stub.graphics_api, "unknown");
+        assert_eq!(unity_stub.summary, "Modern 64-bit");
+
+        let vk = classify_pe_profile("x64", &s(&["vulkan-1.dll", "KERNEL32.dll"]));
+        assert_eq!(vk.compat_tier, "modern");
+        assert_eq!(vk.graphics_api, "vulkan");
+
+        let gl = classify_pe_profile("x64", &s(&["opengl32.dll", "KERNEL32.dll"]));
+        assert_eq!(gl.compat_tier, "modern");
+        assert_eq!(gl.graphics_api, "opengl");
+
+        let missing = detect_exe_profile(Path::new("/nonexistent/synthetic/Celeste.exe"));
+        assert!(!missing.is_legacy());
+        assert_eq!(missing.compat_tier, "unknown");
+        assert_eq!(missing.arch, "unknown");
+        assert_eq!(missing.graphics_api, "unknown");
     }
 }

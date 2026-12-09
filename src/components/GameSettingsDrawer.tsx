@@ -242,11 +242,19 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
       const updated = await api.applyRecommendedBoost(game.id);
       setForm(gameToForm(updated));
       onGameUpdated(updated);
-      onNotify(
-        `Auto-Boost aktif untuk "${updated.name}" (Profil Ultra${
-          updated.low_vram_mode ? ", Hemat VRAM" : ""
-        }${updated.cpu_limit > 0 ? `, ${updated.cpu_limit} Thread` : ""}).`
-      );
+      const profileLabel =
+        updated.boost_profile === "ultra"
+          ? "Boost Ultra"
+          : updated.boost_profile === "balanced"
+            ? "Seimbang (Aman)"
+            : "Standar";
+      const notes = [
+        profileLabel,
+        updated.fps_limit > 0 ? `${updated.fps_limit} FPS` : null,
+        updated.cpu_limit > 0 ? `${updated.cpu_limit} Thread` : null,
+        updated.low_vram_mode ? "Hemat VRAM" : null,
+      ].filter(Boolean);
+      onNotify(`Auto-Boost aktif untuk "${updated.name}" (${notes.join(" · ")}).`);
     } catch (err) {
       onNotify(String(err), true);
     } finally {
@@ -426,9 +434,21 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
           <div className="rounded-lg border border-zinc-800 bg-[#121215] p-4 space-y-3.5">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h3 className="text-xs font-semibold text-zinc-100 flex items-center gap-1.5">
+                <h3 className="text-xs font-semibold text-zinc-100 flex flex-wrap items-center gap-1.5">
                   <Zap className="w-3.5 h-3.5 text-amber-400" />
-                  Boost & Optimasi Performa
+                  <span>Boost &amp; Optimasi Performa</span>
+                  {launchPreview?.scan_report.compat_summary &&
+                    launchPreview.scan_report.compat_tier !== "unknown" && (
+                      <span
+                        className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${
+                          launchPreview.scan_report.compat_tier === "legacy"
+                            ? "bg-amber-950/50 border-amber-700/60 text-amber-200"
+                            : "bg-emerald-950/40 border-emerald-800/60 text-emerald-300"
+                        }`}
+                      >
+                        {launchPreview.scan_report.compat_summary}
+                      </span>
+                    )}
                 </h3>
                 {capabilities && (
                   <p className="text-[11px] text-zinc-400 mt-0.5 flex flex-wrap items-center gap-1.5">
@@ -681,11 +701,25 @@ export const GameSettingsDrawer: React.FC<GameSettingsDrawerProps> = ({
               <h3 className="text-xs font-semibold text-zinc-200">
                 Scanner DLL Mod &amp; Runtime PE
               </h3>
-              {launchPreview?.scan_report.arch && (
-                <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] font-mono text-zinc-300 uppercase">
-                  {launchPreview.scan_report.arch}
-                </span>
-              )}
+              <div className="flex items-center gap-1.5">
+                {launchPreview?.scan_report.compat_summary &&
+                  launchPreview.scan_report.compat_tier !== "unknown" && (
+                    <span
+                      className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${
+                        launchPreview.scan_report.compat_tier === "legacy"
+                          ? "bg-amber-950/50 border-amber-700/60 text-amber-200"
+                          : "bg-zinc-800 border-zinc-700 text-zinc-300"
+                      }`}
+                    >
+                      {launchPreview.scan_report.compat_summary}
+                    </span>
+                  )}
+                {launchPreview?.scan_report.arch && (
+                  <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[10px] font-mono text-zinc-300 uppercase">
+                    {launchPreview.scan_report.arch}
+                  </span>
+                )}
+              </div>
             </div>
 
             <label className="flex items-center justify-between gap-3 py-0.5 cursor-pointer">

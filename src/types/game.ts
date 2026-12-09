@@ -25,6 +25,9 @@ export interface RuntimeRequirement {
 export interface PreLaunchScanReport {
   exe_path: string;
   arch: string;
+  graphics_api?: string;
+  compat_tier?: string;
+  compat_summary?: string;
   detected_dlls: DetectedDll[];
   effective_winedlloverrides: string | null;
   required_runtimes: RuntimeRequirement[];
@@ -213,6 +216,9 @@ export interface InstallerInspection {
   suggested_name: string;
   candidates: ExeCandidate[];
   arch: string;
+  graphics_api?: string;
+  compat_tier?: string;
+  compat_summary?: string;
   recommended_verbs: string[];
   imported_dlls: string[];
   detected_dlls?: DetectedDll[];

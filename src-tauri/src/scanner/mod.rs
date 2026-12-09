@@ -14,12 +14,18 @@ use self::dll_detector::{
     active_override_stems, merge_winedlloverrides, scan_directory_dlls, DetectedDll,
     DllOverridesConfig,
 };
-use self::pe_scanner::{scan_pe_runtimes, RuntimeRequirement};
+use self::pe_scanner::{classify_pe_profile, scan_pe_runtimes, RuntimeRequirement};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreLaunchScanReport {
     pub exe_path: String,
     pub arch: String,
+    #[serde(default)]
+    pub graphics_api: String,
+    #[serde(default)]
+    pub compat_tier: String,
+    #[serde(default)]
+    pub compat_summary: String,
     pub detected_dlls: Vec<DetectedDll>,
     pub effective_winedlloverrides: Option<String>,
     pub required_runtimes: Vec<RuntimeRequirement>,
@@ -104,6 +110,7 @@ pub fn scan_for_launch(
     };
 
     let pe_scan = scan_pe_runtimes(exe_path, prefix_path);
+    let compat = classify_pe_profile(&pe_scan.arch, &pe_scan.imported_dlls);
     let missing_verbs: Vec<String> = pe_scan
         .requirements
         .iter()
@@ -114,6 +121,9 @@ pub fn scan_for_launch(
     PreLaunchScanReport {
         exe_path: exe_path.to_string_lossy().to_string(),
         arch: pe_scan.arch,
+        graphics_api: compat.graphics_api,
+        compat_tier: compat.compat_tier,
+        compat_summary: compat.summary,
         detected_dlls,
         effective_winedlloverrides,
         required_runtimes: pe_scan.requirements,

@@ -1,6 +1,6 @@
 [package]
 name = "exeforge"
-version = "0.1.0"
+version = "0.1.1"
 description = "Auto-Installer dan Launcher Game Windows (.exe) untuk Linux dengan UMU-Launcher & GE-Proton"
 authors = ["ExeForge Contributors"]
 edition = "2021"

@@ -304,6 +304,18 @@ export const InstallModal: React.FC<InstallModalProps> = ({
                 />
               </div>
 
+              {inspection.compat_tier === "legacy" && (
+                <div className="rounded-lg border border-amber-800/60 bg-amber-950/25 px-3.5 py-2.5 text-xs text-amber-200 leading-relaxed">
+                  <span className="font-semibold">
+                    {inspection.compat_summary || "Game Klasik 32-bit / DirectX 9"}
+                  </span>{" "}
+                  terdeteksi — ExeForge otomatis menerapkan setelan aman universal
+                  (profil <span className="font-mono">Seimbang</span>, kunci{" "}
+                  <span className="font-mono">60 FPS</span>, batas maksimal{" "}
+                  <span className="font-mono">8 Thread</span>, tanpa NVAPI/FSR/GameMode).
+                </div>
+              )}
+
               <div className="rounded-lg border border-zinc-800 bg-[#121215] p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs font-medium text-zinc-200">

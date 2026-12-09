@@ -285,8 +285,15 @@ export function App() {
       const updated = await api.applyRecommendedBoost(gameId);
       setGames((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
       setSelectedGame((curr) => (curr?.id === updated.id ? updated : curr));
+      const profileLabel =
+        updated.boost_profile === "ultra"
+          ? "Boost Ultra"
+          : updated.boost_profile === "balanced"
+            ? "Seimbang (Aman)"
+            : "Standar";
       const notes = [
-        "Boost Ultra",
+        profileLabel,
+        updated.fps_limit > 0 ? `${updated.fps_limit} FPS` : null,
         updated.low_vram_mode ? "Hemat VRAM" : null,
         updated.cpu_limit > 0 ? `${updated.cpu_limit} Thread` : null,
         updated.use_gamemode ? "GameMode" : null,

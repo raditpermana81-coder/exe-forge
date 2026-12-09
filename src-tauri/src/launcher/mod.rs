@@ -20,6 +20,7 @@ use crate::runner::{find_executable_in_path, resolve_umu_binary};
 use crate::scanner::{
     self,
     dll_detector::{active_override_stems, scan_directory_dlls, DllOverridesConfig},
+    pe_scanner::{detect_exe_profile, GameCompatProfile},
     PreLaunchScanReport, PreLaunchStatusEvent,
 };
 
@@ -974,23 +975,51 @@ pub fn preview_game_launch(
                 .to_string(),
         );
     }
-    if caps.gpu_vendor == "nvidia" && !game.use_nvapi {
-        warnings.push(
-            "GPU NVIDIA terdeteksi tetapi NVAPI dinonaktifkan — Reflex & optimasi khusus NVIDIA tidak aktif."
-                .to_string(),
-        );
-    }
-    if caps.has_gamemode && !game.use_gamemode {
-        warnings.push(
-            "GameMode terpasang di sistem tetapi belum diaktifkan untuk game ini."
-                .to_string(),
-        );
-    }
-    if caps.cpu_threads >= 24 && game.cpu_limit == 0 {
-        warnings.push(format!(
-            "CPU Anda memiliki {} thread. Untuk game Frostbite/D3D12 (seperti EA FC), membatasi 16 thread sering membuat frame pacing lebih mulus.",
-            caps.cpu_threads
-        ));
+    let is_legacy = scan_report.compat_tier == "legacy";
+    if is_legacy {
+        if game.boost_profile == "ultra" {
+            warnings.push(
+                "Game klasik 32-bit/DX9 terdeteksi menggunakan Boost Ultra — Low-Latency/Reflex berisiko membuat game abort/crash. Gunakan Seimbang atau klik Auto-Boost."
+                    .to_string(),
+            );
+        }
+        if game.fps_limit == 0 {
+            warnings.push(
+                "Batas FPS belum disetel pada game klasik 32-bit/DX9 — pada monitor >60Hz disarankan kunci ke 60 FPS agar physics/engine tetap stabil."
+                    .to_string(),
+            );
+        }
+        if caps.cpu_threads > 8 && (game.cpu_limit == 0 || game.cpu_limit > 8) {
+            warnings.push(format!(
+                "CPU Anda memiliki {} thread. Game klasik 32-bit/DX9 sering mengalami deadlock jika melihat terlalu banyak thread — disarankan batasi ke 8 Thread.",
+                caps.cpu_threads
+            ));
+        }
+        if game.use_gamemode && scan_report.arch == "x86" {
+            warnings.push(
+                "GameMode aktif pada binary 32-bit (x86) — di dalam steamrt4 hal ini sering memicu spam peringatan libgamemode.so tanpa manfaat berarti."
+                    .to_string(),
+            );
+        }
+    } else {
+        if caps.gpu_vendor == "nvidia" && !game.use_nvapi {
+            warnings.push(
+                "GPU NVIDIA terdeteksi tetapi NVAPI dinonaktifkan — Reflex & optimasi khusus NVIDIA tidak aktif."
+                    .to_string(),
+            );
+        }
+        if caps.has_gamemode && !game.use_gamemode {
+            warnings.push(
+                "GameMode terpasang di sistem tetapi belum diaktifkan untuk game ini."
+                    .to_string(),
+            );
+        }
+        if caps.cpu_threads >= 24 && game.cpu_limit == 0 {
+            warnings.push(format!(
+                "CPU Anda memiliki {} thread. Untuk game Frostbite/D3D12 (seperti EA FC), membatasi 16 thread sering membuat frame pacing lebih mulus.",
+                caps.cpu_threads
+            ));
+        }
     }
     if game.boost_profile == "ultra" && game.dxvk_async {
         warnings.push(
@@ -1014,26 +1043,12 @@ pub fn preview_game_launch(
     })
 }
 
-/// Applies hardware-aware optimal Boost settings to a game in one click.
-pub fn apply_recommended_boost(
-    db: &Database,
-    paths: &AppPaths,
-    game_id: &str,
-) -> Result<Game, String> {
-    let caps = detect_system_capabilities();
-    apply_recommended_boost_with_caps(db, paths, game_id, &caps)
-}
-
-pub fn apply_recommended_boost_with_caps(
-    db: &Database,
-    paths: &AppPaths,
-    game_id: &str,
+/// Computes universal recommended Boost settings from `game`, host `caps`, and detected PE `compat`.
+pub fn compute_recommended_boost_update(
+    game: &Game,
     caps: &SystemCapabilities,
-) -> Result<Game, String> {
-    let game = db
-        .get_game(game_id)?
-        .ok_or_else(|| format!("Game '{}' tidak ditemukan", game_id))?;
-
+    compat: &GameCompatProfile,
+) -> GameSettingsUpdate {
     // Strip dangerous Wayland Proton overrides on NVIDIA to prevent blackscreen
     let cleaned_custom_env = if caps.gpu_vendor == "nvidia" {
         if let Ok(serde_json::Value::Object(mut map)) =
@@ -1053,6 +1068,46 @@ pub fn apply_recommended_boost_with_caps(
         "{}".to_string()
     };
 
+    if compat.is_legacy() {
+        let recommended_fps = if game.fps_limit > 0 {
+            game.fps_limit
+        } else {
+            60
+        };
+        let recommended_cpu_limit = if caps.cpu_threads > 8 {
+            if game.cpu_limit > 0 {
+                game.cpu_limit.min(8)
+            } else {
+                8
+            }
+        } else {
+            0
+        };
+
+        return GameSettingsUpdate {
+            id: game.id.clone(),
+            name: game.name.clone(),
+            exe_path: game.exe_path.clone(),
+            working_dir: game.working_dir.clone(),
+            runner_id: game.runner_id.clone(),
+            launch_args: game.launch_args.clone(),
+            use_gamemode: false,
+            use_mangohud: game.use_mangohud,
+            use_fsr: false,
+            dxvk_async: false,
+            use_esync: true,
+            use_fsync: true,
+            use_nvapi: false,
+            boost_profile: "balanced".to_string(),
+            fps_limit: recommended_fps,
+            cpu_limit: recommended_cpu_limit,
+            low_vram_mode: false,
+            custom_env_json: cleaned_custom_env,
+            dll_overrides_json: game.dll_overrides_json.clone(),
+            auto_install_deps: game.auto_install_deps,
+        };
+    }
+
     let recommended_cpu_limit = if game.cpu_limit > 0 {
         game.cpu_limit.min(caps.cpu_threads.max(1))
     } else if caps.cpu_threads >= 24 {
@@ -1061,7 +1116,7 @@ pub fn apply_recommended_boost_with_caps(
         0
     };
 
-    let update = GameSettingsUpdate {
+    GameSettingsUpdate {
         id: game.id.clone(),
         name: game.name.clone(),
         exe_path: game.exe_path.clone(),
@@ -1082,7 +1137,31 @@ pub fn apply_recommended_boost_with_caps(
         custom_env_json: cleaned_custom_env,
         dll_overrides_json: game.dll_overrides_json.clone(),
         auto_install_deps: game.auto_install_deps,
-    };
+    }
+}
+
+/// Applies hardware- and architecture-aware optimal Boost settings to a game in one click.
+pub fn apply_recommended_boost(
+    db: &Database,
+    paths: &AppPaths,
+    game_id: &str,
+) -> Result<Game, String> {
+    let caps = detect_system_capabilities();
+    apply_recommended_boost_with_caps(db, paths, game_id, &caps)
+}
+
+pub fn apply_recommended_boost_with_caps(
+    db: &Database,
+    paths: &AppPaths,
+    game_id: &str,
+    caps: &SystemCapabilities,
+) -> Result<Game, String> {
+    let game = db
+        .get_game(game_id)?
+        .ok_or_else(|| format!("Game '{}' tidak ditemukan", game_id))?;
+
+    let compat = detect_exe_profile(Path::new(&game.exe_path));
+    let update = compute_recommended_boost_update(&game, caps, &compat);
 
     let updated = db.update_game_settings(&update)?;
     if let Some(ref existing_desktop) = updated.desktop_entry_path {
@@ -1201,6 +1280,14 @@ fn run_prelaunch_scan_and_install(
         &game.custom_env_json,
         Some(umu_bin),
     );
+
+    if scan.compat_tier != "unknown" && !scan.compat_summary.is_empty() {
+        log_prelaunch_line(
+            shared_log,
+            echo_stderr,
+            &format!("Profil Game: {}", scan.compat_summary),
+        );
+    }
 
     if let Some(ref overrides) = scan.effective_winedlloverrides {
         let msg = format!("DLL Overrides aktif: WINEDLLOVERRIDES={}", overrides);
@@ -2345,5 +2432,62 @@ mod tests {
                 .unwrap(),
             "3"
         );
+    }
+
+    #[test]
+    fn test_compute_recommended_boost_legacy_32bit_dx9() {
+        let mut game = dummy_game();
+        game.boost_profile = "ultra".to_string();
+        game.fps_limit = 0;
+        game.cpu_limit = 16;
+        game.use_nvapi = true;
+        game.use_fsr = true;
+        game.use_gamemode = true;
+        game.low_vram_mode = true;
+
+        let caps = nvidia_4gb_32t_caps();
+        let legacy = crate::scanner::pe_scanner::classify_pe_profile(
+            "x86",
+            &["d3d9.dll".to_string(), "d3dx9_41.dll".to_string()],
+        );
+        let update = compute_recommended_boost_update(&game, &caps, &legacy);
+
+        assert_eq!(update.boost_profile, "balanced");
+        assert_eq!(update.fps_limit, 60);
+        assert_eq!(update.cpu_limit, 8);
+        assert!(!update.use_nvapi);
+        assert!(!update.use_fsr);
+        assert!(!update.use_gamemode);
+        assert!(!update.dxvk_async);
+        assert!(!update.low_vram_mode);
+        assert!(update.use_esync);
+        assert!(update.use_fsync);
+    }
+
+    #[test]
+    fn test_compute_recommended_boost_modern_64bit_dx11() {
+        let mut game = dummy_game();
+        game.boost_profile = "stock".to_string();
+        game.fps_limit = 0;
+        game.cpu_limit = 0;
+        game.use_nvapi = false;
+        game.use_gamemode = false;
+        game.low_vram_mode = true;
+
+        let caps = nvidia_4gb_32t_caps();
+        let modern = crate::scanner::pe_scanner::classify_pe_profile(
+            "x64",
+            &["d3d11.dll".to_string(), "dxgi.dll".to_string()],
+        );
+        let update = compute_recommended_boost_update(&game, &caps, &modern);
+
+        assert_eq!(update.boost_profile, "ultra");
+        assert_eq!(update.fps_limit, 0);
+        assert_eq!(update.cpu_limit, 16);
+        assert!(update.use_nvapi);
+        assert!(update.use_gamemode);
+        assert!(!update.low_vram_mode);
+        assert!(update.use_esync);
+        assert!(update.use_fsync);
     }
 }

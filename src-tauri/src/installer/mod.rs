@@ -14,13 +14,17 @@ use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
 use crate::db::{AppSettings, Database, Game};
+use crate::launcher::SystemCapabilities;
 use crate::metadata;
 use crate::metadata::desktop_entry;
 use crate::paths::AppPaths;
 use crate::runner;
 use crate::scanner;
 use crate::scanner::dll_detector::{scan_directory_dlls, DetectedDll, DllOverridesConfig};
-use crate::scanner::pe_scanner::{map_dlls_to_requirements, RuntimeRequirement};
+use crate::scanner::pe_scanner::{
+    classify_pe_profile, detect_exe_profile, map_dlls_to_requirements, GameCompatProfile,
+    RuntimeRequirement,
+};
 
 use self::pe_analyzer::{analyze_pe, extract_best_icon_png, PeAnalysis};
 use self::snapshot::{diff_and_rank_exes, snapshot_exes, ExeCandidate};
@@ -40,12 +44,62 @@ pub struct InstallerInspection {
     pub suggested_name: String,
     pub candidates: Vec<ExeCandidate>,
     pub arch: String,
+    #[serde(default)]
+    pub graphics_api: String,
+    #[serde(default)]
+    pub compat_tier: String,
+    #[serde(default)]
+    pub compat_summary: String,
     pub recommended_verbs: Vec<String>,
     pub imported_dlls: Vec<String>,
     pub detected_dlls: Vec<DetectedDll>,
     pub runtime_requirements: Vec<RuntimeRequirement>,
     pub icon_path: Option<String>,
     pub installer_exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitialGameProfile {
+    pub boost_profile: String,
+    pub fps_limit: u32,
+    pub cpu_limit: u32,
+    pub use_nvapi: bool,
+    pub use_fsr: bool,
+    pub use_gamemode: bool,
+    pub use_mangohud: bool,
+    pub low_vram_mode: bool,
+}
+
+/// Computes universal, hardware- and architecture-aware initial settings for a newly added game.
+pub fn compute_initial_game_profile(
+    compat: &GameCompatProfile,
+    caps: &SystemCapabilities,
+    settings: &AppSettings,
+) -> InitialGameProfile {
+    let use_mangohud = settings.default_mangohud && caps.has_mangohud;
+    if compat.is_legacy() {
+        InitialGameProfile {
+            boost_profile: "balanced".to_string(),
+            fps_limit: 60,
+            cpu_limit: if caps.cpu_threads > 8 { 8 } else { 0 },
+            use_nvapi: false,
+            use_fsr: false,
+            use_gamemode: false,
+            use_mangohud,
+            low_vram_mode: false,
+        }
+    } else {
+        InitialGameProfile {
+            boost_profile: "balanced".to_string(),
+            fps_limit: 0,
+            cpu_limit: if caps.cpu_threads >= 24 { 16 } else { 0 },
+            use_nvapi: caps.gpu_vendor == "nvidia",
+            use_fsr: settings.default_fsr,
+            use_gamemode: settings.default_gamemode && caps.has_gamemode,
+            use_mangohud,
+            low_vram_mode: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -522,6 +576,7 @@ pub async fn run_exe_installer(
         .map(|dir| scan_directory_dlls(dir, &DllOverridesConfig::default()))
         .unwrap_or_default();
     let runtime_requirements = map_dlls_to_requirements(&analysis.imported_dlls);
+    let compat = classify_pe_profile(&analysis.arch, &analysis.imported_dlls);
 
     Ok(InstallerInspection {
         game_id,
@@ -530,6 +585,9 @@ pub async fn run_exe_installer(
         suggested_name,
         candidates,
         arch: analysis.arch,
+        graphics_api: compat.graphics_api,
+        compat_tier: compat.compat_tier,
+        compat_summary: compat.summary,
         recommended_verbs: analysis.recommended_verbs,
         imported_dlls: analysis.imported_dlls,
         detected_dlls,
@@ -604,6 +662,7 @@ pub async fn inspect_portable_exe(
         .map(|dir| scan_directory_dlls(dir, &DllOverridesConfig::default()))
         .unwrap_or_default();
     let runtime_requirements = map_dlls_to_requirements(&analysis.imported_dlls);
+    let compat = classify_pe_profile(&analysis.arch, &analysis.imported_dlls);
 
     Ok(InstallerInspection {
         game_id,
@@ -612,6 +671,9 @@ pub async fn inspect_portable_exe(
         suggested_name,
         candidates: vec![candidate],
         arch: analysis.arch,
+        graphics_api: compat.graphics_api,
+        compat_tier: compat.compat_tier,
+        compat_summary: compat.summary,
         recommended_verbs: analysis.recommended_verbs,
         imported_dlls: analysis.imported_dlls,
         detected_dlls,
@@ -712,6 +774,31 @@ pub async fn finalize_install(
     };
 
     let caps = crate::launcher::detect_system_capabilities();
+    let compat = detect_exe_profile(&exe_path);
+    let initial = compute_initial_game_profile(&compat, &caps, &settings);
+
+    if compat.compat_tier != "unknown" {
+        emit_install_log(
+            Some(&app),
+            &req.game_id,
+            "fetching-metadata",
+            format!(
+                "Profil universal terdeteksi: {} (FPS: {}, CPU: {})",
+                compat.summary,
+                if initial.fps_limit > 0 {
+                    format!("{} FPS", initial.fps_limit)
+                } else {
+                    "Tanpa Batas".to_string()
+                },
+                if initial.cpu_limit > 0 {
+                    format!("{} Thread", initial.cpu_limit)
+                } else {
+                    "Semua".to_string()
+                }
+            ),
+        );
+    }
+
     let mut game = Game {
         id: req.game_id.clone(),
         name: req.name.trim().to_string(),
@@ -723,17 +810,17 @@ pub async fn finalize_install(
         cover_path,
         icon_path,
         launch_args: String::new(),
-        use_gamemode: settings.default_gamemode && caps.has_gamemode,
-        use_mangohud: settings.default_mangohud && caps.has_mangohud,
-        use_fsr: settings.default_fsr,
+        use_gamemode: initial.use_gamemode,
+        use_mangohud: initial.use_mangohud,
+        use_fsr: initial.use_fsr,
         dxvk_async: false,
         use_esync: true,
         use_fsync: true,
-        use_nvapi: caps.gpu_vendor == "nvidia",
-        boost_profile: "balanced".to_string(),
-        fps_limit: 0,
-        cpu_limit: 0,
-        low_vram_mode: false,
+        use_nvapi: initial.use_nvapi,
+        boost_profile: initial.boost_profile,
+        fps_limit: initial.fps_limit,
+        cpu_limit: initial.cpu_limit,
+        low_vram_mode: initial.low_vram_mode,
         custom_env_json: "{}".to_string(),
         dll_overrides_json: req.dll_overrides_json.unwrap_or_else(|| "{}".to_string()),
         auto_install_deps: true,
@@ -1025,5 +1112,51 @@ mod tests {
         assert!(is_generic_product_name("BootstrapPackagedGame"));
         assert!(is_generic_product_name("TODO: <Product name>"));
         assert!(!is_generic_product_name("Hollow Knight"));
+    }
+
+    #[test]
+    fn test_compute_initial_game_profile_legacy_vs_modern() {
+        let caps = SystemCapabilities {
+            has_gamemode: true,
+            has_mangohud: true,
+            has_gamescope: false,
+            has_vulkaninfo: true,
+            has_winetricks: true,
+            has_umu_system: true,
+            has_iso_tools: true,
+            has_ntsync: true,
+            gpu_vendor: "nvidia".to_string(),
+            gpu_name: Some("NVIDIA GeForce GTX 1650".to_string()),
+            gpu_vram_mb: Some(4096),
+            cpu_threads: 32,
+            cpu_core_order: Vec::new(),
+            is_low_vram: true,
+        };
+        let settings = AppSettings::default();
+
+        let legacy = classify_pe_profile("x86", &["d3d9.dll".to_string()]);
+        let legacy_init = compute_initial_game_profile(&legacy, &caps, &settings);
+        assert_eq!(legacy_init.boost_profile, "balanced");
+        assert_eq!(legacy_init.fps_limit, 60);
+        assert_eq!(legacy_init.cpu_limit, 8);
+        assert!(!legacy_init.use_nvapi);
+        assert!(!legacy_init.use_fsr);
+        assert!(!legacy_init.use_gamemode);
+        assert!(!legacy_init.low_vram_mode);
+
+        let modern = classify_pe_profile("x64", &["d3d11.dll".to_string(), "dxgi.dll".to_string()]);
+        let modern_init = compute_initial_game_profile(&modern, &caps, &settings);
+        assert_eq!(modern_init.boost_profile, "balanced");
+        assert_eq!(modern_init.fps_limit, 0);
+        assert_eq!(modern_init.cpu_limit, 16);
+        assert!(modern_init.use_nvapi);
+        assert_eq!(modern_init.use_fsr, settings.default_fsr);
+        assert!(modern_init.use_gamemode);
+        assert!(!modern_init.low_vram_mode);
+
+        let mut low_thread_caps = caps;
+        low_thread_caps.cpu_threads = 8;
+        let legacy_8t = compute_initial_game_profile(&legacy, &low_thread_caps, &settings);
+        assert_eq!(legacy_8t.cpu_limit, 0);
     }
 }
