@@ -1,0 +1,71 @@
+# Maintainer: Radit <raditpermana81-coder>
+pkgname=exeforge
+pkgver=0.1.1
+pkgrel=1
+pkgdesc="Auto-installer dan launcher game Windows (.exe, .msi, .iso) untuk Linux berbasis Tauri v2, UMU-Launcher, dan GE-Proton"
+arch=('x86_64')
+url="https://github.com/raditpermana81-coder/exe-forge"
+license=('MIT')
+depends=(
+  'gtk3'
+  'libappindicator-gtk3'
+  'librsvg'
+  'openssl'
+  'webkit2gtk-4.1'
+)
+makedepends=(
+  'cargo'
+  'git'
+  'nodejs'
+  'npm'
+  'patchelf'
+  'rust'
+)
+optdepends=(
+  'gamemode: prioritas CPU & I/O saat game berjalan'
+  'lib32-gamemode: dukungan GameMode untuk game 32-bit'
+  'mangohud: overlay FPS, frametime, dan suhu GPU'
+  'lib32-mangohud: overlay MangoHud untuk game 32-bit'
+  'p7zip: ekstraksi file .iso otomatis tanpa mount'
+  'umu-launcher: runner UMU bawaan sistem'
+  'winetricks: instalasi runtime Windows tambahan'
+)
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/exe-forge-${pkgver}"
+  npm ci
+}
+
+build() {
+  cd "${srcdir}/exe-forge-${pkgver}"
+  npm run tauri -- build --no-bundle
+}
+
+check() {
+  cd "${srcdir}/exe-forge-${pkgver}"
+  npm test
+  cargo test --manifest-path src-tauri/Cargo.toml
+}
+
+package() {
+  cd "${srcdir}/exe-forge-${pkgver}"
+
+  install -Dm755 "src-tauri/target/release/exeforge" "${pkgdir}/usr/bin/exeforge"
+  install -Dm644 "src-tauri/icons/128x128.png" "${pkgdir}/usr/share/icons/hicolor/128x128/apps/exeforge.png"
+  install -Dm644 "src-tauri/icons/icon.png" "${pkgdir}/usr/share/icons/hicolor/512x512/apps/exeforge.png"
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+
+  install -Dm644 /dev/stdin "${pkgdir}/usr/share/applications/exeforge.desktop" <<'EOF'
+[Desktop Entry]
+Name=ExeForge
+Comment=Auto-Installer dan Launcher Game Windows (.exe / .iso) untuk Linux
+Exec=exeforge %u
+Icon=exeforge
+Terminal=false
+Type=Application
+Categories=Game;Utility;
+StartupWMClass=exeforge
+EOF
+}

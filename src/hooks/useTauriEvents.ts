@@ -7,7 +7,7 @@ import type {
   InstallLogEvent,
   PreLaunchStatusEvent,
 } from "../types/game";
-import { isTauriRuntime, registerPreviewListeners } from "../utils/previewMock";
+import { isTauriRuntime } from "../utils/runtime";
 
 interface UseTauriEventsOptions {
   onExeDropped?: (filePath: string) => void;
@@ -35,24 +35,31 @@ export function useTauriEvents(options: UseTauriEventsOptions) {
     const unlisteners: Array<() => void> = [];
 
     if (!isTauriRuntime()) {
-      registerPreviewListeners({
-        onDownloadProgress: (ev) => {
+      let releasePreview: (() => void) | undefined;
+      if (import.meta.env.DEV) {
+        void import("../utils/previewMock").then(({ registerPreviewListeners }) => {
           if (!active) return;
-          setDownloadProgress(ev);
-          if (ev.stage === "completed" || ev.stage === "error") {
-            setTimeout(() => {
-              if (active) setDownloadProgress(null);
-            }, ev.stage === "error" ? 3500 : 2200);
-          }
-        },
-        onInstallLog: (ev) => {
-          if (!active) return;
-          setInstallLogs((prev) => [...prev.slice(-400), ev]);
-        },
-      });
+          registerPreviewListeners({
+            onDownloadProgress: (ev) => {
+              if (!active) return;
+              setDownloadProgress(ev);
+              if (ev.stage === "completed" || ev.stage === "error") {
+                setTimeout(() => {
+                  if (active) setDownloadProgress(null);
+                }, ev.stage === "error" ? 3500 : 2200);
+              }
+            },
+            onInstallLog: (ev) => {
+              if (!active) return;
+              setInstallLogs((prev) => [...prev.slice(-400), ev]);
+            },
+          });
+          releasePreview = () => registerPreviewListeners({});
+        });
+      }
       return () => {
         active = false;
-        registerPreviewListeners({});
+        releasePreview?.();
       };
     }
 

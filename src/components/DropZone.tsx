@@ -8,7 +8,7 @@ import {
   Upload,
 } from "lucide-react";
 import type { Runner } from "../types/game";
-import { isTauriRuntime } from "../utils/previewMock";
+import { isTauriRuntime } from "../utils/runtime";
 
 interface DropZoneProps {
   runners: Runner[];

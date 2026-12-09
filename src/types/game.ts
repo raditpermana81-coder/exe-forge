@@ -1,5 +1,13 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { isTauriRuntime, previewApi } from "../utils/previewMock";
+import { isTauriRuntime } from "../utils/runtime";
+
+async function loadPreviewApi() {
+  if (!import.meta.env.DEV) {
+    throw new Error("Tauri runtime tidak tersedia pada build produksi.");
+  }
+  const mod = await import("../utils/previewMock");
+  return mod.previewApi;
+}
 
 export interface DetectedDll {
   stem: string;
@@ -292,29 +300,33 @@ export function formatBytes(bytes: number): string {
 
 export const api = {
   listGames: () =>
-    isTauriRuntime() ? invoke<Game[]>("list_games") : previewApi.listGames(),
+    isTauriRuntime()
+      ? invoke<Game[]>("list_games")
+      : loadPreviewApi().then((p) => p.listGames()),
   getGame: (id: string) =>
-    isTauriRuntime() ? invoke<Game | null>("get_game", { id }) : previewApi.getGame(id),
+    isTauriRuntime()
+      ? invoke<Game | null>("get_game", { id })
+      : loadPreviewApi().then((p) => p.getGame(id)),
   updateGameSettings: (update: GameSettingsUpdate) =>
     isTauriRuntime()
       ? invoke<Game>("update_game_settings", { update })
-      : previewApi.updateGameSettings(update),
+      : loadPreviewApi().then((p) => p.updateGameSettings(update)),
   deleteGame: (id: string, deletePrefix: boolean) =>
     isTauriRuntime()
       ? invoke<void>("delete_game", { id, deletePrefix })
-      : previewApi.deleteGame(id),
+      : loadPreviewApi().then((p) => p.deleteGame(id)),
   launchGame: (gameId: string) =>
     isTauriRuntime()
       ? invoke<void>("launch_game", { gameId })
-      : previewApi.launchGame(gameId),
+      : loadPreviewApi().then((p) => p.launchGame(gameId)),
   stopGame: (gameId: string) =>
     isTauriRuntime()
       ? invoke<void>("stop_game", { gameId })
-      : previewApi.stopGame(gameId),
+      : loadPreviewApi().then((p) => p.stopGame(gameId)),
   getRunningGames: () =>
     isTauriRuntime()
       ? invoke<string[]>("get_running_games")
-      : previewApi.getRunningGames(),
+      : loadPreviewApi().then((p) => p.getRunningGames()),
   startExeInstaller: (
     installerPath: string,
     customName: string | null,
@@ -326,7 +338,9 @@ export const api = {
           customName,
           runnerId,
         })
-      : previewApi.startExeInstaller(installerPath, customName, runnerId),
+      : loadPreviewApi().then((p) =>
+          p.startExeInstaller(installerPath, customName, runnerId)
+        ),
   inspectPortableExe: (
     exePath: string,
     customName: string | null,
@@ -338,100 +352,104 @@ export const api = {
           customName,
           runnerId,
         })
-      : previewApi.inspectPortableExe(exePath, customName, runnerId),
+      : loadPreviewApi().then((p) =>
+          p.inspectPortableExe(exePath, customName, runnerId)
+        ),
   finalizeGameInstall: (request: FinalizeInstallRequest) =>
     isTauriRuntime()
       ? invoke<Game>("finalize_game_install", { request })
-      : previewApi.finalizeGameInstall(request),
+      : loadPreviewApi().then((p) => p.finalizeGameInstall(request)),
   runGameWinetricks: (gameId: string, verbs: string[]) =>
     isTauriRuntime()
       ? invoke<void>("run_game_winetricks", { gameId, verbs })
-      : previewApi.runGameWinetricks(),
+      : loadPreviewApi().then((p) => p.runGameWinetricks()),
   refreshGameMetadata: (gameId: string) =>
     isTauriRuntime()
       ? invoke<Game>("refresh_game_metadata", { gameId })
-      : previewApi.refreshGameMetadata(gameId),
+      : loadPreviewApi().then((p) => p.refreshGameMetadata(gameId)),
   toggleDesktopShortcut: (gameId: string, enable: boolean) =>
     isTauriRuntime()
       ? invoke<Game>("toggle_desktop_shortcut", { gameId, enable })
-      : previewApi.toggleDesktopShortcut(gameId, enable),
+      : loadPreviewApi().then((p) => p.toggleDesktopShortcut(gameId, enable)),
   getSystemCapabilities: () =>
     isTauriRuntime()
       ? invoke<SystemCapabilities>("get_system_capabilities")
-      : previewApi.getSystemCapabilities(),
+      : loadPreviewApi().then((p) => p.getSystemCapabilities()),
   getBootstrapStatus: () =>
     isTauriRuntime()
       ? invoke<RunnerBootstrapStatus>("get_bootstrap_status")
-      : previewApi.getBootstrapStatus(),
+      : loadPreviewApi().then((p) => p.getBootstrapStatus()),
   bootstrapRunners: () =>
     isTauriRuntime()
       ? invoke<RunnerBootstrapStatus>("bootstrap_runners")
-      : previewApi.bootstrapRunners(),
+      : loadPreviewApi().then((p) => p.bootstrapRunners()),
   listInstalledRunners: () =>
     isTauriRuntime()
       ? invoke<Runner[]>("list_installed_runners")
-      : previewApi.listInstalledRunners(),
+      : loadPreviewApi().then((p) => p.listInstalledRunners()),
   fetchRemoteReleases: (kind: "ge-proton" | "umu") =>
     isTauriRuntime()
       ? invoke<RemoteRelease[]>("fetch_remote_releases", { kind })
-      : previewApi.fetchRemoteReleases(kind),
+      : loadPreviewApi().then((p) => p.fetchRemoteReleases(kind)),
   installRemoteRelease: (release: RemoteRelease) =>
     isTauriRuntime()
       ? invoke<Runner>("install_remote_release", { release })
-      : previewApi.installRemoteRelease(release),
+      : loadPreviewApi().then((p) => p.installRemoteRelease(release)),
   setDefaultRunner: (runnerId: string) =>
     isTauriRuntime()
       ? invoke<void>("set_default_runner", { runnerId })
-      : previewApi.setDefaultRunner(runnerId),
+      : loadPreviewApi().then((p) => p.setDefaultRunner(runnerId)),
   deleteRunner: (runnerId: string) =>
     isTauriRuntime()
       ? invoke<void>("delete_runner", { runnerId })
-      : previewApi.deleteRunner(runnerId),
+      : loadPreviewApi().then((p) => p.deleteRunner(runnerId)),
   getAppSettings: () =>
     isTauriRuntime()
       ? invoke<AppSettings>("get_app_settings")
-      : previewApi.getAppSettings(),
+      : loadPreviewApi().then((p) => p.getAppSettings()),
   saveAppSettings: (settings: AppSettings) =>
     isTauriRuntime()
       ? invoke<AppSettings>("save_app_settings", { settings })
-      : previewApi.saveAppSettings(settings),
+      : loadPreviewApi().then((p) => p.saveAppSettings(settings)),
   readGameLog: (gameId: string) =>
     isTauriRuntime()
       ? invoke<string>("read_game_log", { gameId })
-      : previewApi.readGameLog(gameId),
+      : loadPreviewApi().then((p) => p.readGameLog(gameId)),
   openPrefixFolder: (gameId: string) =>
     isTauriRuntime()
       ? invoke<void>("open_prefix_folder", { gameId })
-      : previewApi.openPrefixFolder(),
+      : loadPreviewApi().then((p) => p.openPrefixFolder()),
   cancelInstallCleanup: (gameId: string) =>
     isTauriRuntime()
       ? invoke<void>("cancel_install_cleanup", { gameId })
-      : previewApi.cancelInstallCleanup(gameId),
+      : loadPreviewApi().then((p) => p.cancelInstallCleanup(gameId)),
   setCustomGameCover: (gameId: string, sourceImagePath: string) =>
     isTauriRuntime()
       ? invoke<Game>("set_custom_game_cover", { gameId, sourceImagePath })
-      : previewApi.setCustomGameCover(gameId, sourceImagePath),
+      : loadPreviewApi().then((p) =>
+          p.setCustomGameCover(gameId, sourceImagePath)
+        ),
   runPrefixTool: (gameId: string, tool: "winecfg" | "kill-wineserver") =>
     isTauriRuntime()
       ? invoke<void>("run_prefix_tool", { gameId, tool })
-      : previewApi.runPrefixTool(gameId, tool),
+      : loadPreviewApi().then((p) => p.runPrefixTool(gameId, tool)),
   previewLaunchPlan: (gameId: string, draft?: GameSettingsUpdate) =>
     isTauriRuntime()
       ? invoke<LaunchPlanPreview>("preview_launch_plan", {
           gameId,
           draft: draft ?? null,
         })
-      : previewApi.previewLaunchPlan(gameId, draft),
+      : loadPreviewApi().then((p) => p.previewLaunchPlan(gameId, draft)),
   scanGameDependencies: (gameId: string) =>
     isTauriRuntime()
       ? invoke<PreLaunchScanReport>("scan_game_dependencies", { gameId })
-      : previewApi.scanGameDependencies(gameId),
+      : loadPreviewApi().then((p) => p.scanGameDependencies(gameId)),
   applyRecommendedBoost: (gameId: string) =>
     isTauriRuntime()
       ? invoke<Game>("apply_recommended_boost", { gameId })
-      : previewApi.applyRecommendedBoost(gameId),
+      : loadPreviewApi().then((p) => p.applyRecommendedBoost(gameId)),
   clearShaderCache: (gameId: string) =>
     isTauriRuntime()
       ? invoke<number>("clear_shader_cache", { gameId })
-      : previewApi.clearShaderCache(gameId),
+      : loadPreviewApi().then((p) => p.clearShaderCache(gameId)),
 };

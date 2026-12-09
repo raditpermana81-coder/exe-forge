@@ -28,7 +28,7 @@ import {
   type RunnerBootstrapStatus,
   type SystemCapabilities,
 } from "./types/game";
-import { isTauriRuntime } from "./utils/previewMock";
+import { isTauriRuntime } from "./utils/runtime";
 
 const DEFAULT_SETTINGS: AppSettings = {
   steamgriddb_api_key: "",

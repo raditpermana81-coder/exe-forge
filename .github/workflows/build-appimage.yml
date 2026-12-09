@@ -52,6 +52,9 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Run frontend unit tests
+        run: npm test
+
       - name: Frontend type-check & production build
         run: npm run build
 
@@ -69,7 +72,15 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: 'ExeForge ${{ github.ref_name }}'
-          releaseBody: 'Auto-built Linux AppImage release for ExeForge.'
+          releaseBody: |
+            ## ExeForge ${{ github.ref_name }}
+
+            Lihat detail lengkap perubahan di [CHANGELOG.md](https://github.com/raditpermana81-coder/exe-forge/blob/main/CHANGELOG.md).
+
+            ### Paket Siap Pakai (Linux x86_64)
+            - **AppImage**: Unduh file `.AppImage`, jalankan `chmod +x ExeForge_*.AppImage && ./ExeForge_*.AppImage`
+            - **Debian / Ubuntu**: Unduh file `.deb`, pasang dengan `sudo apt install ./ExeForge_*.deb`
+            - **Arch / CachyOS**: Tersedia `packaging/arch/PKGBUILD` di repositori untuk build via `makepkg -si`
           releaseDraft: true
           prerelease: false
 
